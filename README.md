@@ -1,5 +1,4 @@
 # xuexitong-helper V1.0.1（学习通刷课刷题辅助工具）
-#小留言：目前还在维护阶段，不能保证不出bug（
 基于 **页面内脚本执行+ 便携 Chrome for Testing + 本地 WebUI** 的学习通辅助工具。
 
 - 项目名：`xuexitong-helper`
