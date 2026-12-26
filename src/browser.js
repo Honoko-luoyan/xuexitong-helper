@@ -9,6 +9,7 @@ const execFileAsync = promisify(execFile);
 
 const LAUNCH_ARGS = [
   '--start-maximized',
+  '--disable-gpu',
   '--disable-background-timer-throttling',
   '--disable-renderer-backgrounding',
   '--disable-backgrounding-occluded-windows',

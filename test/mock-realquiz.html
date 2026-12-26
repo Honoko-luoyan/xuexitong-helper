@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>真实结构模拟章节测验</title>
+  <style>
+    body { font-family: sans-serif; padding: 12px; }
+    .questionLi { margin-bottom: 14px; border-bottom: 1px solid #ccc; padding-bottom: 8px; }
+    li { margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <div class="testTit_status" id="testStatusEl"></div>
+
+  <div class="singleQuesId" data="10001">
+    <div class="TiMu" data="0">
+      <div class="Zy_TItle"><div class="clearfix">1. 【单选题】通识教育最强调培养学生哪方面的素养？（2.0分）</div></div>
+      <ul>
+        <li><label class="after">跨学科视野与综合素养</label></li>
+        <li><label class="after">单一机械操作技能</label></li>
+        <li><label class="after">应试答题技巧</label></li>
+      </ul>
+      <input type="hidden" id="answertype10001" value="0" />
+    </div>
+  </div>
+
+  <div class="singleQuesId" data="10002">
+    <div class="TiMu" data="1">
+      <div class="Zy_TItle"><div class="clearfix">2. 【多选题】以下属于人文通识经典领域的有哪些？</div></div>
+      <ul>
+        <li><label class="after">哲学</label></li>
+        <li><label class="after">历史学</label></li>
+        <li><label class="after">汽车机械维修实操</label></li>
+      </ul>
+      <input type="hidden" id="answertype10002" value="1" />
+    </div>
+  </div>
+
+  <div class="singleQuesId" data="10003">
+    <div class="TiMu" data="2">
+      <div class="Zy_TItle"><div class="clearfix">3. 【填空题】模拟未入库填空：标准大气压下纯水的沸点是____摄氏度。</div></div>
+      <textarea class="fillarea" rows="2"></textarea>
+      <a href="javascript:void(0)" onclick="saveQuestion()">保存本题</a>
+      <input type="hidden" id="answertype10003" value="2" />
+    </div>
+  </div>
+
+  <script>
+    window.saveQuestion = function () { window.__perQSaveCount = (window.__perQSaveCount || 0) + 1; };
+    // 模拟超星自定义 label 点击（无 input，靠 aria-checked 标记）
+    document.querySelectorAll('.singleQuesId').forEach((box) => {
+      const isMulti = box.querySelector('input[id^="answertype"]')?.value === '1';
+      box.querySelectorAll('li').forEach((li) => {
+        const lab = li.querySelector('label');
+        if (!lab) return;
+        li.setAttribute('aria-checked', 'false');
+        lab.style.cursor = 'pointer';
+        lab.addEventListener('click', (e) => {
+          e.preventDefault();
+          if (!isMulti) {
+            box.querySelectorAll('li').forEach((sib) => sib.setAttribute('aria-checked', 'false'));
+            li.setAttribute('aria-checked', 'true');
+          } else {
+            li.setAttribute('aria-checked', li.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+          }
+        });
+      });
+    });
+
+    // 模拟超星原生全局函数
+    window.__blueSubmitCalled = 0;
+    window.__confirmCalled = 0;
+    window.__noSubmitCalled = 0;
+    window.__perQSaveCount = 0;
+
+    function post(action) {
+      return fetch('/mock/api/realquiz-state', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+      });
+    }
+
+    window.btnBlueSubmit = function () {
+      window.__blueSubmitCalled++;
+      return post('submit');
+    };
+    window.submitCheckTimes = function () {
+      window.__confirmCalled++;
+      document.getElementById('testStatusEl').classList.add('testTit_status_complete');
+      return post('confirm');
+    };
+    window.noSubmit = function () {
+      window.__noSubmitCalled++;
+      return post('save');
+    };
+  </script>
+</body>
+</html>

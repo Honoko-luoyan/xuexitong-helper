@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>xuexitong-helper V1.0.1 · 学习通辅助控制台</title>
+  <title>xuexitong-helper V1.0.2 · 学习通辅助控制台</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div>
-      <h1>学习通辅助工具 <span class="ver">xuexitong-helper · V1.0.1</span></h1>
+      <h1>学习通辅助工具 <span class="ver">xuexitong-helper · V1.0.2</span></h1>
       <p class="sub">便携 Chrome for Testing 内运行 · 自动识别课程与考试 · 题库供应商实时状态</p>
     </div>
     <div class="top-right">
@@ -147,9 +147,37 @@
         </div>
       </div>
 
+      <div class="card mt16">
+        <div class="row space-between wrap">
+          <h2>自定义机构 / 三方题库接口（兼容 OCS / tikuAdapter / REST JSON）</h2>
+          <button class="btn btn-sm btn-primary" id="btnSaveCustomApis">保存自定义接口列表</button>
+        </div>
+        <p class="hint">如果你搜到其他机构的题库 API 或本地部署了 tikuAdapter / AI-Answer-database，可以直接添加到这里。支持常见 8 种返回结构（answer / data.answer / result / content / [[题,答]] 等），无需改代码。</p>
+        <div class="row wrap mt10">
+          <input type="text" id="customName" class="tok-input" placeholder="供应商名称（如：某机构题库）" />
+          <input type="text" id="customUrl" style="min-width:280px;flex:1;" placeholder="接口 URL（http(s)://...）" />
+          <select id="customMethod"><option value="POST">POST</option><option value="GET">GET</option></select>
+          <select id="customStyle">
+            <option value="ocs">通用 JSON（含题干/选项/Token）</option>
+            <option value="adapter">tikuAdapter 格式</option>
+            <option value="question">只传 question 字段</option>
+          </select>
+          <input type="password" id="customToken" class="tok-input" placeholder="Token（可选）" />
+          <input type="text" id="customPath" class="tok-input" placeholder="返回路径（可选，如 data.answer）" />
+          <button class="btn btn-sm btn-success" id="btnAddCustomApi">添加</button>
+        </div>
+        <div class="table-wrap mt10">
+          <table>
+            <thead><tr><th>启用</th><th>名称</th><th>接口 URL</th><th>Token</th><th>实时状态</th><th>操作</th></tr></thead>
+            <tbody id="customApiTbody"><tr><td colspan="6" class="muted">尚未添加自定义接口</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="grid-2 mt16">
         <div class="card">
           <h2>DeepSeek 官方 API（题库未命中时的 AI 兜底）</h2>
+          <div class="muted small" id="dsLiveStatus">AI 状态：待机</div>
           <div class="form-item">
             <label>API Key <span class="muted small" id="dsKeyHint"></span></label>
             <input type="password" id="deepseekApiKey" placeholder="输入官方 API Key（sk-...）" autocomplete="off" />
@@ -162,6 +190,7 @@
               <option value="deepseek-reasoner"></option>
             </datalist>
           </div>
+          <label class="check"><input type="checkbox" id="deepseekWebSearch" checked /> 题库全未命中时先用 Bing 检索网页资料辅助 AI 判断（免费公开搜索，无需额外 Key）</label>
           <div class="row wrap">
             <button class="btn btn-primary btn-sm" id="btnSaveDs">保存 DeepSeek 配置</button>
             <button class="btn btn-sm" id="btnTestDs">测试连接</button>

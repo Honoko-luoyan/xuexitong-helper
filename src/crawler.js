@@ -11,11 +11,12 @@ const DEFAULT_BASES = {
   studentCourseUrl: 'https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse',
   cardsUrl: 'https://mooc1.chaoxing.com/mooc-ans/knowledge/cards',
   examListUrl: 'https://mooc1-api.chaoxing.com/exam-ans/exam/test/examcode/examlist',
-  studyPageBase: 'https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentstudy'
+  studyPageBase: 'https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentstudy',
+  ananasBase: 'https://mooc1.chaoxing.com/ananas'
 };
 
 const TYPE_LABELS = {
-  video: '视频', audio: '音频', document: '文档', workid: '作业/测验', read: '阅读', live: '直播', other: '其他'
+  video: '视频', audio: '音频', document: '文档', workid: '作业/测验', read: '阅读', live: '直播', hyperlink: '链接', other: '其他'
 };
 
 export function courseKeyOf(c) {
@@ -231,8 +232,9 @@ export class CourseCrawler {
   parseChaptersHtml(html) {
     const $ = cheerio.load(html);
     let progress = null;
-    const pm = html.match(/已完成任务点\s*[:：]\s*<span[^>]*>(\d+)<\/span>\s*\/\s*(\d+)/) ||
-      html.match(/已完成任务点\s*[:：]\s*(\d+)\s*\/\s*(\d+)/);
+    // 去掉所有标签后匹配，兼容多层 span 嵌套、空格与全角冒号
+    const plain = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    const pm = plain.match(/已完成任务点\s*[:：]?\s*(\d+)\s*\/\s*(\d+)/);
     if (pm) progress = { done: Number(pm[1]), total: Number(pm[2]) };
 
     const chapters = [];
@@ -258,16 +260,33 @@ export class CourseCrawler {
       const title = ($p.find('a.clicktitle').first().text() || itemDiv.attr('title') || $li.find('a.clicktitle').first().text() || '').trim();
       if (!title) return;
       const jobVal = $li.find('input.knowledgeJobCount').first().attr('value');
-      const jobCount = Number(jobVal) || Number(($li.find('.catalog_points_yi').first().text() || '').match(/\d+/)?.[0]) || 0;
-      const tipsText = $li.find('span.bntHoverTips').text();
-      const completed = tipsText.includes('已完成') || $li.find('.icon_yiwanc, .icon-yiwanc').length > 0;
-      const locked = tipsText.includes('未开放') || tipsText.includes('解锁') || text.includes('未开放') || /icon_suo|lock/.test($li.html() || '');
+      const ufVal = $li.find('input.jobUnfinishCount, .jobUnfinishCount').first().attr('value');
+      const unFinishCount = ufVal !== undefined && ufVal !== '' && Number.isFinite(Number(ufVal)) ? Number(ufVal) : null;
+      const pendingText = $li.find('.catalog_points_yi').first().text() || '';
+      const pendingM = pendingText.match(/\d+/);
+      const pendingCount = pendingM ? Number(pendingM[0]) : unFinishCount;
+      const jobCount = Number(jobVal) || (pendingCount !== null ? pendingCount : 0);
+      const tipsText = ($li.find('span.bntHoverTips').text() || '').trim();
+      const htmlFrag = $li.html() || '';
+      const hasDoneIcon = $li.find('.icon_yiwanc, .icon-yiwanc, .icon_pass, .icon_wanc').length > 0 || htmlFrag.includes('icon_yiwanc');
+      // 注意不能用简单的 includes('已完成')，因为“未完成”“已完成1/2”都会包含该子串
+      const strictTipDone = tipsText.includes('已完成') && !tipsText.includes('未完成') && !/\d+\s*[\/／]\s*\d+/.test(tipsText);
+      let completed;
+      if (unFinishCount !== null) completed = unFinishCount === 0;
+      else if (hasDoneIcon) completed = true;
+      else if (pendingCount !== null) completed = pendingCount === 0;
+      else completed = strictTipDone;
+
+      const locked = !completed && (tipsText.includes('未开放') || tipsText.includes('解锁') || text.includes('暂未开放') || text.includes('未开放') || /icon_suo/.test(htmlFrag));
       seenIds.add(id);
       order++;
       chapters.push({
         id, order, unitTitle: unitTitle || `第 ${Math.ceil(order / 10)} 组`,
         title: decodeEntities(title),
-        jobCount: jobCount || 1,
+        jobCount: jobCount || 0,
+        unFinishCount,
+        pendingCount,
+        pageCompleted: Boolean(completed),
         completed: Boolean(completed),
         locked: Boolean(locked && !completed),
         jobs: [],
@@ -290,6 +309,25 @@ export class CourseCrawler {
         if ($(li).find('li').length > 0 && $(li).find('div[id^="cur"], div.chapter_item').length === 0) return;
         extractFromLi(li, '全部章节');
       });
+    }
+    // 若没有官方进度文本但有小节未完成数输入框，按 OCS 的 unFinishCount 汇总已做任务数
+    if (!progress && chapters.some((c) => c.unFinishCount !== null)) {
+      let total = 0;
+      let done = 0;
+      for (const c of chapters) {
+        const uf = c.unFinishCount;
+        const tc = c.jobCount || uf || 0;
+        if (uf !== null) {
+          total += Math.max(tc, uf);
+          done += Math.max(0, Math.max(tc, uf) - uf);
+        } else if (c.pageCompleted) {
+          total += tc;
+          done += tc;
+        } else {
+          total += tc;
+        }
+      }
+      progress = { done, total };
     }
     return { chapters, progress };
   }
@@ -336,7 +374,8 @@ export class CourseCrawler {
       if (num > 0) await this.sleep(90);
       const { text } = await this.getHtml(this.bases.cardsUrl, {
         clazzid: course.clazzId, courseid: course.courseId, knowledgeid: pointId,
-        ut: 's', cpi: course.cpi, v: '2025-0424-1038-3', mooc2: '1', num: String(num)
+        ut: 's', cpi: course.cpi, v: '2025-0424-1038-3', mooc2: '1', num: String(num),
+        _dc: String(Date.now() + num)
       });
       if (text.includes('章节未开放') || text.includes('未开放')) {
         notOpen = true;
@@ -349,20 +388,53 @@ export class CourseCrawler {
         const prop = card.property || {};
         const typeRaw = String(card.type || '').toLowerCase();
         const isLive = typeRaw.includes('live') || prop.liveId || prop.streamName;
-        const type = isLive ? 'live' : (['video', 'audio', 'document', 'workid', 'read'].includes(typeRaw) ? typeRaw : 'other');
-        if (!card.job && !card.jobid && type !== 'workid' && type !== 'read') return;
-        const jobid = String(card.jobid || prop._jobid || prop.workid || `${pointId}_${cardIdx}`);
+        // 任务类型对照超星真实模块（OCS：insertbook/insertdoc/insertflash/work/insertaudio/insertvideo）
+        const mod = String(prop.module || '').toLowerCase();
+        let type = isLive ? 'live' : (['video', 'audio', 'document', 'workid', 'read'].includes(typeRaw) ? typeRaw : '');
+        if (!type) {
+          if (typeRaw === 'work') type = 'workid';
+          else if (mod === 'work') type = 'workid';
+          else if (mod === 'insertaudio') type = 'audio';
+          else if (mod === 'insertvideo') type = 'video';
+          else if (mod === 'insertdoc' || mod === 'insertbook' || mod === 'insertflash') type = 'document';
+          else type = 'other';
+        }
+
+        // 关键：超星 jobid 或 _jobid 存在才是任务点；测验不是任务点时没有 jobid 或为空字符串
+        const jobidRaw = card.jobid || prop._jobid || prop.jobid || '';
+        const isJobFlag = toBool(card.job);
+        const hasWorkId = Boolean(prop.workid) && type === 'workid';
+        if (!jobidRaw && !isJobFlag && !hasWorkId) return; // 非任务点嵌入资源不计入任务点列表
+        const jobid = String(jobidRaw || prop.workid || `job_${pointId}_${cardIdx}`);
         if (seenJobs.has(jobid)) return;
         seenJobs.add(jobid);
         newCount++;
+
+        // isPassed 只有音视频有；非媒体不拿它硬判，记 statusKnown 由小节完成状态推导
+        let isPassed = false;
+        let statusKnown = false;
+        if (type === 'video' || type === 'audio') {
+          isPassed = toBool(card.isPassed);
+          statusKnown = true;
+        } else {
+          const explicit = card.isPassed !== undefined && card.isPassed !== null ? toBool(card.isPassed) : toBool(prop.isPassed ?? prop.isPass);
+          const readDone = type === 'read' && toBool(prop.read);
+          if (explicit || readDone) {
+            isPassed = true;
+            statusKnown = true;
+          }
+        }
         allJobs.push({
           jobid, type, typeLabel: TYPE_LABELS[type] || type,
-          title: prop.name || prop.title || TYPE_LABELS[type] || type,
+          module: mod || '',
+          title: prop.name || prop.title || prop.bookname || TYPE_LABELS[type] || type,
           objectid: card.objectId || prop.objectid || '',
           mid: card.mid || '',
-          isPassed: Boolean(card.isPassed),
-          otherinfo: card.otherInfo || '',
-          jtoken: card.jtoken || '',
+          isPassed,
+          explicitPassed: isPassed,
+          statusKnown,
+          otherinfo: card.otherInfo || card.otherinfo || '',
+          jtoken: card.jtoken || prop.jtoken || '',
           enc: card.enc || ''
         });
       });
@@ -443,9 +515,8 @@ export class CourseCrawler {
             ch.jobs = res.jobs;
             ch.notOpen = res.notOpen;
             ch.jobsLoaded = true;
-            if (ch.jobs.length) {
-              ch.completed = ch.jobs.every((j) => j.isPassed);
-            }
+            this.resolveChapterJobs(ch);
+
           } catch (err) {
             this.emitLog(`读取章节 ${ch.title} 任务点失败：${err.message}`, 'warn');
             if (err.message.includes('访问限制')) break;
@@ -477,20 +548,24 @@ export class CourseCrawler {
         }
       }
 
-      // 进度计算
-      const totalJobs = chapters.reduce((acc, ch) => acc + (ch.jobsLoaded ? ch.jobs.length : ch.jobCount), 0);
-      const doneJobs = chapters.reduce((acc, ch) => acc + (ch.jobsLoaded ? ch.jobs.filter((j) => j.isPassed).length : (ch.completed ? ch.jobCount : 0)), 0);
+      for (const ch of chapters) {
+        if (ch.jobsLoaded && ch.jobs.length) {
+          ch.completed = !ch.locked && (ch.jobs.every((j) => j.isPassed) || ch.pageCompleted);
+        }
+      }
 
       const detail = {
         courseKey: key,
         course: { ...course },
         chapters,
-        progress: parsed.progress || { done: doneJobs, total: totalJobs },
+        serverProgress: parsed.progress,
+        progress: null,
         exams,
         fetchedAt: new Date().toISOString(),
         jobsLoaded: mergedJobsLoaded
       };
       this.courseDetails[key] = detail;
+      this.recomputeDetailProgress(key);
       const listEntry = this.courses.find((c) => courseKeyOf(c) === key);
       if (listEntry) {
         listEntry.progress = detail.progress;
@@ -504,6 +579,117 @@ export class CourseCrawler {
       return detail;
     } finally {
       this.refreshingDetailKeys.delete(key);
+    }
+  }
+
+  recomputeDetailProgress(courseKey) {
+    const detail = this.courseDetails[courseKey];
+    if (!detail) return null;
+    const chs = detail.chapters || [];
+    let jobsDone = 0;
+    let jobsTotal = 0;
+    for (const ch of chs) {
+      const jobs = ch.jobs || [];
+      if (ch.jobsLoaded && jobs.length) {
+        jobsTotal += jobs.length;
+        jobsDone += jobs.filter((j) => j.isPassed).length;
+      } else {
+        jobsTotal += ch.jobCount || 0;
+        if (ch.pageCompleted) jobsDone += ch.jobCount || 0;
+      }
+    }
+    const sp = detail.serverProgress;
+    detail.progress = {
+      done: sp ? sp.done : jobsDone,
+      total: sp ? sp.total : jobsTotal,
+      jobsDone,
+      jobsTotal
+    };
+    const listEntry = this.courses.find((c) => courseKeyOf(c) === courseKey);
+    if (listEntry) listEntry.progress = detail.progress;
+    return detail.progress;
+  }
+
+  resolveChapterJobs(ch) {
+    const jobs = ch || {};
+    const list = jobs.jobs || [];
+    const sectionDone = jobs.pageCompleted || jobs.unFinishCount === 0;
+    for (const j of list) {
+      j.isPassed = Boolean(j.explicitPassed ?? j.isPassed);
+      j.inferred = false;
+      if (j.type === 'video' || j.type === 'audio') {
+        j.statusLabel = j.isPassed ? '已完成' : '未完成';
+        continue;
+      }
+      if (j.isPassed) {
+        j.statusLabel = '已完成';
+      } else if (sectionDone) {
+        j.isPassed = true;
+        j.inferred = true;
+        j.statusLabel = '已完成(按小节)';
+      } else {
+        j.statusLabel = '状态按小节核对';
+      }
+    }
+  }
+
+  async refreshProgressFromPage(courseKey) {
+    const detail = this.courseDetails[courseKey];
+    if (!detail) return null;
+    try {
+      const meta = await this.peekChapterMeta(courseKey);
+      detail.serverProgress = meta.progress || detail.serverProgress;
+      for (const ch of detail.chapters) {
+        const fresh = meta.chapters.find((c) => c.id === ch.id);
+        if (fresh) {
+          ch.locked = fresh.locked;
+          ch.pageCompleted = fresh.pageCompleted ?? fresh.completed;
+          ch.unFinishCount = fresh.unFinishCount ?? null;
+          if (!ch.jobsLoaded || !ch.jobs.length) ch.jobCount = fresh.jobCount || ch.jobCount;
+        }
+      }
+      // 汇总每节“已完成”：任务点全部通过，或服务器页小节标记已完成且无剩余未过任务
+      for (const ch of detail.chapters) {
+        const jobs = ch.jobs || [];
+        this.resolveChapterJobs(ch);
+        const allJobsPassed = jobs.length > 0 && jobs.every((j) => j.isPassed);
+        ch.completed = !ch.locked && (ch.pageCompleted || ch.unFinishCount === 0 || allJobsPassed);
+      }
+      this.recomputeDetailProgress(courseKey);
+      this.saveCache();
+      this.emitEvent({ kind: 'courseDetail', data: detail });
+      this.emitEvent({ kind: 'courses', data: this.getOverview() });
+    } catch (err) {
+      this.emitLog(`刷新官方已做进度失败：${err.message}`, 'warn');
+    }
+    return detail.progress;
+  }
+
+  async completeDocumentOrRead(course, chapter, job) {
+    const ananas = this.bases.ananasBase || 'https://mooc1.chaoxing.com/ananas';
+    const kidM = (job.otherinfo || '').match(/nodeId_(\d+)-/);
+    const knowledgeid = kidM ? kidM[1] : String(chapter.id);
+    const baseParams = {
+      jobid: job.jobid,
+      knowledgeid,
+      courseid: course.courseId,
+      clazzid: course.clazzId,
+      jtoken: job.jtoken || ''
+    };
+    const headers = {
+      Referer: this.getStudyUrl(course, chapter.id),
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36'
+    };
+    try {
+      if (job.type === 'read') {
+        const { text, status } = await this.getHtml(`${ananas}/job/readv2`, baseParams, headers);
+        return { ok: status === 200, msg: text.slice(0, 120), type: 'read' };
+      }
+      // 默认按 PDF/文档任务处理
+      const { text, status } = await this.getHtml(`${ananas}/job/document`, { ...baseParams, _dc: String(Date.now()) }, headers);
+      return { ok: status === 200, msg: text.slice(0, 120), type: 'document' };
+    } catch (err) {
+      return { ok: false, msg: err.message, type: job.type };
     }
   }
 
@@ -657,6 +843,15 @@ export function parseExamTableHtml(html, baseUrl) {
     $('table tbody tr, table tr').each((_, tr) => pushRow($(tr)));
   }
   return rows;
+}
+
+function toBool(v) {
+  if (v === true || v === 1) return true;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    return s === '1' || s === 'true' || s === 'yes';
+  }
+  return false;
 }
 
 function decodeEntities(s) {

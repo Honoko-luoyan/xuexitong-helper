@@ -8,6 +8,8 @@
   let currentDetail = null;
   let selectedCourseKey = null;
   let tikuStatsCache = { cacheCount: 0, stats: {} };
+  let customApis = [];
+  const capiStatuses = {};
 
   async function api(path, method = 'GET', body) {
     const sep = path.includes('?') ? '&' : '?';
@@ -17,9 +19,7 @@
       body: body !== undefined ? JSON.stringify(body) : undefined
     });
     const data = await resp.json().catch(() => ({ ok: false, error: '响应解析失败' }));
-    if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
-    }
+    if (!resp.ok || data.ok === false) throw new Error(data.error || `HTTP ${resp.status}`);
     return data;
   }
 
@@ -72,14 +72,19 @@
     $('safeVideoMode').checked = cfg.safeVideoMode !== false;
     $('courseAutoSubmit').checked = Boolean(cfg.courseAutoSubmit);
     $('examAutoSubmit').checked = Boolean(cfg.examAutoSubmit);
+    $('deepseekWebSearch').checked = cfg.deepseekWebSearch !== false;
     $('deepseekModel').value = cfg.deepseekModel || 'deepseek-chat';
     $('dsKeyHint').textContent = cfg.deepseekApiKeyMasked ? `（已保存：${cfg.deepseekApiKeyMasked}）` : '（未配置）';
-    $('dsBadge').textContent = cfg.hasDeepseekKey ? `DeepSeek 已配置` : 'DeepSeek 未配置';
+    $('dsBadge').textContent = cfg.hasDeepseekKey ? 'DeepSeek 已配置' : 'DeepSeek 未配置';
     $('dsBadge').className = 'badge ' + (cfg.hasDeepseekKey ? 'badge-success' : 'badge-muted');
 
     for (const [id, masked] of Object.entries(cfg.providerTokensMasked || {})) {
       const inp = document.querySelector(`[data-token-input="${id}"]`);
-      if (inp) inp.placeholder = masked ? `已保存 ${masked}` : '粘贴 Token';
+      if (inp) inp.placeholder = masked ? `已保存 ${masked}` : (id.startsWith('icodef') ? '可选 Token 提额（留空免费）' : '粘贴 Token');
+    }
+    if (Array.isArray(cfg.customApis)) {
+      customApis = cfg.customApis.map((c) => ({ ...c, token: '' }));
+      renderCustomApis();
     }
   }
 
@@ -91,6 +96,10 @@
       providerStatuses = tiku.providerStatuses;
       updateProviderStatusCells();
     }
+    if (Array.isArray(tiku.customApiStatuses)) {
+      for (const s of tiku.customApiStatuses) capiStatuses[s.providerId] = s;
+      renderCustomApis();
+    }
   }
 
   function providerStatusBadge(pst, meta) {
@@ -99,15 +108,13 @@
       querying: ['badge-info badge-pulse', '查询中...'],
       hit: ['badge-success', '命中/可用'],
       miss: ['badge-muted', '未命中(接口正常)'],
-      ratelimit: ['badge-warn', '限流冷却90s'],
+      ratelimit: ['badge-warn', '限流冷却中'],
       cooldown: ['badge-warn', '故障冷却中'],
       error: ['badge-danger', '异常/不可用'],
       disabled: ['badge-muted', '已停用'],
       'no-token': ['badge-muted', '未配置Token']
     };
-    if (meta?.kind === 'token' && !pst?.tokenConfigured && st === 'no-token') {
-      return `<span class="badge badge-muted">未配置Token</span>`;
-    }
+    if (meta?.kind === 'token' && !pst?.tokenConfigured && st === 'no-token') return `<span class="badge badge-muted">未配置Token</span>`;
     const [cls, text] = map[st] || ['badge-muted', '待机'];
     return `<span class="badge ${cls}">${text}</span>`;
   }
@@ -132,30 +139,106 @@
     const freeList = providerCatalog.filter((p) => p.kind === 'free');
     const tokList = providerCatalog.filter((p) => p.kind === 'token');
 
-    freeBody.innerHTML = freeList.map((p) => `
-      <tr>
+    freeBody.innerHTML = freeList.map((p) => {
+      const optTok = (p.id === 'icodef' || p.id === 'icodef_go')
+        ? `<div class="mt6"><input type="password" class="tok-input" data-token-input="${p.id}" placeholder="可选 Token 提额（留空免费）" autocomplete="off" /></div>`
+        : '';
+      return `<tr>
         <td><input type="checkbox" data-penabled="${p.id}" ${providerStatuses[p.id]?.enabled !== false ? 'checked' : ''} /></td>
         <td><b>${escapeHtml(p.name)}</b></td>
-        <td><a href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">${escapeHtml(p.siteUrl)}</a><div class="muted small">${escapeHtml(p.note)}</div></td>
+        <td><a href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">${escapeHtml(p.siteUrl)}</a><div class="muted small">${escapeHtml(p.note)}</div>${optTok}</td>
         <td data-pstatus="${p.id}"></td>
         <td data-pdetail="${p.id}" class="small"></td>
         <td data-platency="${p.id}" class="small">-</td>
-      </tr>`).join('');
+      </tr>`;
+    }).join('');
 
     tokBody.innerHTML = tokList.map((p) => `
       <tr>
         <td><input type="checkbox" data-penabled="${p.id}" ${providerStatuses[p.id]?.enabled !== false ? 'checked' : ''} /></td>
         <td><b>${escapeHtml(p.name)}</b></td>
         <td><a href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">获取 Token / 官网 ↗</a><div class="muted small">${escapeHtml(p.siteUrl)}</div><div class="muted small">${escapeHtml(p.note)}</div></td>
-        <td>
-          <input type="password" class="tok-input" data-token-input="${p.id}" placeholder="粘贴 Token" autocomplete="off" />
-        </td>
+        <td><input type="password" class="tok-input" data-token-input="${p.id}" placeholder="粘贴 Token" autocomplete="off" /></td>
         <td data-pstatus="${p.id}"></td>
         <td data-pdetail="${p.id}" class="small"></td>
       </tr>`).join('');
 
     updateProviderStatusCells();
   }
+
+  // ---------------- 自定义机构接口 ----------------
+  function renderCustomApis() {
+    const tbody = $('customApiTbody');
+    if (!tbody) return;
+    if (!customApis.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted">尚未添加自定义接口</td></tr>';
+      return;
+    }
+    tbody.innerHTML = customApis.map((c) => {
+      const st = capiStatuses[`custom_${c.id}`] || {};
+      return `<tr>
+        <td><input type="checkbox" data-capi-enabled="${escapeHtml(c.id)}" ${c.enabled !== false ? 'checked' : ''} /></td>
+        <td><b>${escapeHtml(c.name)}</b><div class="muted small">${escapeHtml(c.method)} · ${escapeHtml(c.style)}</div></td>
+        <td class="small break">${escapeHtml(c.url)}</td>
+        <td class="small">${c.tokenSet ? '已配置 ' + escapeHtml(c.tokenMasked || '') : '无 Token'}</td>
+        <td><div data-capi-status="${escapeHtml(c.id)}">${providerStatusBadge(st, { kind: 'custom' })}</div><div class="muted small">${escapeHtml(st.lastDetail || st.detail || '')}</div></td>
+        <td><button class="btn btn-sm btn-danger-outline" data-capi-del="${escapeHtml(c.id)}">删除</button></td>
+      </tr>`;
+    }).join('');
+
+    document.querySelectorAll('[data-capi-del]').forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.capiDel;
+        customApis = customApis.filter((x) => x.id !== id);
+        await persistCustomApis();
+      };
+    });
+  }
+
+  async function persistCustomApis() {
+    const payload = customApis.map((c) => ({
+      id: c.id, name: c.name, url: c.url, method: c.method, style: c.style,
+      answerPath: c.answerPath || '', enabled: c.enabled !== false, token: c.token || ''
+    }));
+    const r = await api('/api/config', 'POST', { customApis: payload });
+    applyConfig(r.config);
+    applyTiku(r.tiku);
+  }
+
+  $('btnAddCustomApi').onclick = async () => {
+    const name = $('customName').value.trim();
+    const url = $('customUrl').value.trim();
+    if (!name || !url) return alert('请填写供应商名称和接口 URL');
+    if (!/^https?:\/\//i.test(url)) return alert('接口 URL 需以 http:// 或 https:// 开头');
+    customApis.push({
+      id: Math.random().toString(36).slice(2, 10),
+      name,
+      url,
+      method: $('customMethod').value,
+      style: $('customStyle').value,
+      token: $('customToken').value.trim(),
+      answerPath: $('customPath').value.trim(),
+      enabled: true
+    });
+    $('customName').value = '';
+    $('customUrl').value = '';
+    $('customToken').value = '';
+    $('customPath').value = '';
+    try {
+      await persistCustomApis();
+    } catch (e) { alert(e.message); }
+  };
+
+  $('btnSaveCustomApis').onclick = async () => {
+    document.querySelectorAll('[data-capi-enabled]').forEach((cb) => {
+      const item = customApis.find((x) => x.id === cb.dataset.capiEnabled);
+      if (item) item.enabled = cb.checked;
+    });
+    try {
+      await persistCustomApis();
+      alert('已保存自定义接口列表');
+    } catch (e) { alert(e.message); }
+  };
 
   // ---------------- Courses ----------------
   function renderCourses() {
@@ -170,9 +253,9 @@
       return;
     }
     $('courseTbody').innerHTML = courses.map((c) => {
-      const prog = c.progress ? `${c.progress.done ?? '-'}/${c.progress.total ?? '-'}` : '点击查看';
+      const prog = c.progress ? `已做 ${c.progress.done ?? '-'}/${c.progress.total ?? '-'}` : '点击查看';
       const pct = c.progress && c.progress.total ? Math.round((c.progress.done / c.progress.total) * 100) + '%' : '';
-      return `<tr class="course-row ${selectedCourseKey === c.courseKey ? 'active-course' : ''}" data-ckey="${escapeHtml(c.courseKey)}">
+      return `<tr class="course-row ${selectedCourseKey === c.courseKey ? 'active-course' : ''}">
         <td><b>${escapeHtml(c.title)}</b></td>
         <td>${escapeHtml(c.teacher || '-')}</td>
         <td>${prog} <span class="muted small">${pct}</span></td>
@@ -192,8 +275,8 @@
   async function loadCourseDetail(courseKey, force) {
     selectedCourseKey = courseKey;
     renderCourses();
-    $('detailTitle').textContent = '正在加载课程章节、任务点与考试信息（任务点爬取限速，请稍候）...';
-    $('detailBody').innerHTML = '<span class="muted">后台正在爬取章节和任务点卡片数据，日志和下方进度会实时更新...</span>';
+    $('detailTitle').textContent = '正在加载课程章节、任务点与考试信息（限速爬取中，请稍候）...';
+    $('detailBody').innerHTML = '<span class="muted">后台正在爬取章节和任务点数据...</span>';
     $('detailActions').style.display = 'none';
     try {
       const r = await api('/api/courses/detail', 'POST', { courseKey, includeJobs: true, force: Boolean(force) });
@@ -215,15 +298,13 @@
     selectedCourseKey = d.courseKey;
     const chs = d.chapters || [];
     const exams = d.exams || [];
-    $('detailTitle').textContent = `《${d.course.title}》（${d.course.teacher || ''}） · ${chs.length} 个小节 · ${exams.length} 场考试`;
+    $('detailTitle').textContent = `《${d.course.title}》（${d.course.teacher || ''}） · 已做任务点 ${d.progress?.done ?? '-'}/${d.progress?.total ?? '-'} · ${chs.length} 个小节 · ${exams.length} 场考试`;
     $('detailActions').style.display = 'flex';
 
-    // 保留已勾选的章节/考试状态
     const prevChChecked = new Set([...document.querySelectorAll('.ch-cb:checked')].map((x) => x.dataset.chId));
     const prevExChecked = new Set([...document.querySelectorAll('.exam-cb:checked')].map((x) => x.value));
     const sameCourseRendered = Boolean(document.querySelector('.ch-cb'));
 
-    // 按单元分组保持顺序
     const unitMap = new Map();
     for (const ch of chs) {
       const u = ch.unitTitle || '章节';
@@ -237,11 +318,16 @@
         const checked = sameCourseRendered ? prevChChecked.has(ch.id) : true;
         const statusBadge = ch.locked ? '<span class="badge badge-muted">未开放/锁定</span>' : (ch.completed ? '<span class="badge badge-success">已完成</span>' : '<span class="badge badge-warn">未完成</span>');
         const jobsHtml = (ch.jobs && ch.jobs.length)
-          ? ch.jobs.map((j) => `<span class="job-tag ${j.isPassed ? 'passed' : 'failed'}" title="${escapeHtml(j.jobid)}">[${escapeHtml(j.typeLabel || j.type)}] ${escapeHtml(j.title || '')} ${j.isPassed ? '✓' : '✗'}</span>`).join('')
-          : `<span class="muted small">（${ch.locked ? '章节未开放' : `预计任务数 ${ch.jobCount || '-'}`}）</span>`;
+          ? ch.jobs.map((j) => {
+            const lbl = j.statusLabel || (j.isPassed ? '已完成' : '未完成');
+            const cls = lbl.startsWith('已完成') ? 'passed' : (lbl === '未完成' ? 'failed' : '');
+            return `<span class="job-tag ${cls}">[${escapeHtml(j.typeLabel || j.type)}] ${escapeHtml(j.title || '')}（${escapeHtml(lbl)}）</span>`;
+          }).join('')
+          : `<span class="muted small">（${ch.locked ? '章节未开放' : `未完成 ${ch.unFinishCount ?? ch.jobCount ?? '-'} 项`}）</span>`;
+        const ufText = ch.unFinishCount !== null && ch.unFinishCount !== undefined ? ` · 待完成 ${ch.unFinishCount}` : '';
         chHtml += `<div class="ch-row">
           <label class="check inline"><input type="checkbox" class="ch-cb" data-ch-id="${escapeHtml(ch.id)}" ${checked ? 'checked' : ''} />
-          <b>${ch.order}.</b> ${escapeHtml(ch.title)}</label> ${statusBadge}
+          <b>${ch.order}.</b> ${escapeHtml(ch.title)}</label> ${statusBadge} <span class="muted small">${ufText}</span>
           <div class="mt6">${jobsHtml}</div>
         </div>`;
       }
@@ -250,7 +336,7 @@
 
     chHtml += '<h3 class="mt16">课程考试信息（默认勾选未交卷的考试）</h3>';
     if (!exams.length) {
-      chHtml += '<div class="muted small">暂未解析到该课程的考试记录（可能老师未发布考试，或考试入口结构不同，可刷新重试）。</div>';
+      chHtml += '<div class="muted small">暂未解析到该课程的考试记录（可能老师未发布考试，可点“重新爬取”重试）。</div>';
     } else {
       chHtml += `<div class="table-wrap mt6"><table>
         <thead><tr><th>选择</th><th>考试名称</th><th>时间</th><th>时长</th><th>考试状态</th><th>作答状态</th><th>分数</th><th>方式</th></tr></thead>
@@ -289,7 +375,7 @@
     </tr>`).join('');
   }
 
-  function renderPrecheck(report, courseKey) {
+  function renderPrecheck(report) {
     if (!report) return;
     const box = $('precheckBox');
     box.classList.remove('hidden');
@@ -305,7 +391,7 @@
         <span class="small">${p.hits}/${p.tested}（${p.rate}%）· ${p.avgMs}ms</span>
       </div>`;
     }).join('');
-    box.innerHTML = `<div class="row space-between"><b>课程题库预检结果（样本 ${report.sampleCount} 题，开刷时将优先使用命中率高的题库）</b></div>${rows}`;
+    box.innerHTML = `<div class="row space-between"><b>课程题库预检结果（样本 ${report.sampleCount} 题，开刷时优先使用命中率高的题库）</b></div>${rows}`;
   }
 
   // ---------------- Progress & Task ----------------
@@ -316,9 +402,7 @@
     $('progressPercent').textContent = `${pct}%`;
     $('progressTitle').textContent = p.courseTitle ? `${p.courseTitle} — ${p.currentItemTitle || ''}` : (p.phase === 'idle' ? '当前空闲' : '任务执行中');
     $('progressDetail').textContent = p.detailText || '';
-    if (p.precheck && (p.mode === 'course' || p.mode === 'precheck')) {
-      renderPrecheck(p.precheck);
-    }
+    if (p.precheck && (p.mode === 'course' || p.mode === 'precheck')) renderPrecheck(p.precheck);
   }
 
   function applyTask(t) {
@@ -336,7 +420,7 @@
 
   // ---------------- Question table ----------------
   const STATUS_SHORT = { hit: '✓', miss: '未中', error: '错', ratelimit: '限流', cooldown: '冷却', disabled: '关' };
-  const NAME_SHORT = { '一之题库（免费直连）': '一之', '百度不挂科网页题库': '不挂科', '爱点题库（免费接口）': '爱点免费', '万能题库（免费接口）': '万能免费', 'muketool 公共接口': 'muketool' };
+  const NAME_SHORT = { '一之题库（免费直连）': '一之', '百度不挂科网页题库': '不挂科', '爱点题库（免费接口）': '爱点免费', '万能题库（免费接口）': '万能免费', 'muketool 公共接口': 'muketool', 'Bing 全网网页答案检索': 'Bing', 'GO题 / 网课小工具题库': 'GO题' };
 
   function traceHtml(trace) {
     if (!trace || !trace.length) return '<span class="muted">-</span>';
@@ -349,7 +433,7 @@
   function prependQuestion(q) {
     const tbody = $('questionTbody');
     const tr = document.createElement('tr');
-    const typeNames = { single: '单选', multiple: '多选', judge: '判断', fill: '填空' };
+    const typeNames = { single: '单选', multiple: '多选', judge: '判断', fill: '填空', essay: '简答' };
     tr.innerHTML = `<td>${escapeHtml(q.time || '')}</td><td>${escapeHtml(q.stem)}</td><td>${typeNames[q.type] || q.type}</td><td>${escapeHtml(q.sourceLabel)}<div class="muted small">${escapeHtml(q.status || '')}</div></td><td>${escapeHtml(q.answer)}</td><td>${traceHtml(q.trace)}</td>`;
     tbody.insertBefore(tr, tbody.firstChild);
     while (tbody.children.length > 100) tbody.removeChild(tbody.lastChild);
@@ -370,14 +454,8 @@
           coursesOverview = msg.data;
           renderCourses();
         } else if (msg.kind === 'courseDetail') {
-          coursesOverview = coursesOverview || { courses: [] };
-          if (selectedCourseKey === msg.data.courseKey || !selectedCourseKey) {
+          if (selectedCourseKey === msg.data.courseKey) {
             currentDetail = msg.data;
-            if (selectedCourseKey === msg.data.courseKey) renderCourseDetail();
-          }
-          if (!currentDetail && msg.data.chapters) {
-            currentDetail = msg.data;
-            selectedCourseKey = msg.data.courseKey;
             renderCourseDetail();
           }
         } else if (msg.kind === 'crawlProgress') {
@@ -386,15 +464,22 @@
           renderPrecheck(msg.data.report);
         } else if (msg.kind === 'providerStatus') {
           const st = msg.data;
-          const prev = providerStatuses[st.providerId] || {};
-          providerStatuses[st.providerId] = { ...prev, ...st, lastStatus: st.status, lastDetail: st.detail, lastLatencyMs: st.latencyMs };
-          providerStatuses[st.providerId].status = st.status;
-          updateProviderStatusCells();
+          if (st.providerId === 'deepseek') {
+            $('dsLiveStatus').textContent = `AI 状态：${st.detail || st.status}${st.latencyMs ? `（${st.latencyMs}ms）` : ''}`;
+          } else if (st.kind === 'custom') {
+            capiStatuses[st.providerId] = { status: st.status, lastDetail: st.detail, lastLatencyMs: st.latencyMs };
+            const el = document.querySelector(`[data-capi-status="${st.providerId.replace('custom_', '')}"]`);
+            if (el) el.innerHTML = `${providerStatusBadge({ status: st.status }, { kind: 'custom' })}<div class="muted small">${escapeHtml(st.detail || '')}</div>`;
+          } else {
+            providerStatuses[st.providerId] = { ...(providerStatuses[st.providerId] || {}), ...st, lastStatus: st.status, lastDetail: st.detail, lastLatencyMs: st.latencyMs };
+            providerStatuses[st.providerId].status = st.status;
+            updateProviderStatusCells();
+          }
           if (st.status === 'querying' || st.status === 'hit') {
             $('lastQueryInfo').textContent = `最近查题活动：[${st.name}] ${st.status === 'querying' ? '查询中' : '命中'} — ${st.detail || ''}（题干：${st.questionShort || '-'}）`;
           }
         } else if (msg.kind === 'providerStatusBatch') {
-          providerStatuses = msg.data;
+          providerStatuses = { ...providerStatuses, ...msg.data };
           updateProviderStatusCells();
         } else if (msg.kind === 'question') {
           prependQuestion(msg.data);
@@ -479,7 +564,7 @@
     if (!currentDetail) return alert('请先在课程列表点击一门课程的“查看详情”');
     const ids = [...document.querySelectorAll('.ch-cb:checked')].map((x) => x.dataset.chId);
     if (!ids.length) return alert('请至少勾选一个章节（或点“完成全部未完成章节”）');
-    if (!confirm(`将对《${currentDetail.course.title}》勾选的 ${ids.length} 个小节自动按顺序完成，含题库预检和章节测验自动提交（受章节测验自动提交开关控制）。确定开始？`)) return;
+    if (!confirm(`将对《${currentDetail.course.title}》勾选的 ${ids.length} 个小节自动按顺序完成。确定开始？`)) return;
     try {
       await api('/api/course/start', 'POST', { courseKey: currentDetail.courseKey, chapterIds: ids, onlyUnfinished: false });
     } catch (e) { alert(e.message); }
@@ -563,7 +648,7 @@
   };
 
   $('btnSaveDs').onclick = async () => {
-    const patch = { deepseekModel: $('deepseekModel').value.trim() };
+    const patch = { deepseekModel: $('deepseekModel').value.trim(), deepseekWebSearch: $('deepseekWebSearch').checked };
     const key = $('deepseekApiKey').value.trim();
     if (key) patch.deepseekApiKey = key;
     try {
@@ -573,6 +658,7 @@
       $('dsTestResult').textContent = '已保存';
     } catch (e) { alert(e.message); }
   };
+  $('deepseekWebSearch').onchange = (e) => savePart({ deepseekWebSearch: e.target.checked });
   $('btnClearDs').onclick = () => savePart({ deepseekApiKey: '__CLEAR__' });
   $('btnTestDs').onclick = async () => {
     $('dsTestResult').textContent = '正在测试...';

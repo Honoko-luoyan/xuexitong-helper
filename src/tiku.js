@@ -2,16 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, atomicWriteJson, loadConfig } from './config.js';
 import { queryDeepSeek } from './deepseek.js';
-import { normalizeText, textSimilarity } from './tiku-sim.js';
+import { normalizeText, textSimilarity, queryVariants, cleanStemForQuery } from './tiku-sim.js';
 import {
   PROVIDERS, PROVIDER_MAP, FREE_PROVIDER_IDS, TOKEN_PROVIDER_IDS,
-  DEFAULT_FREE_ORDER, DEFAULT_TOKEN_ORDER, queryProviderById
+  DEFAULT_FREE_ORDER, DEFAULT_TOKEN_ORDER, queryProviderById, queryCustomApi, bingSearch
 } from './providers.js';
 
 export { normalizeText, textSimilarity } from './tiku-sim.js';
 
 const CACHE_FILE = path.join(DATA_DIR, 'tiku-cache.json');
-const GARBAGE_RE = /公众号|加群|微信[号：:]?|QQ群|客服|充值|付费题库|购买|吃饭饭|叛逆|未搜索到答案|暂未收录|扫码关注|联系群主/i;
+const GARBAGE_RE = /公众号|加群|微信[号：:]?|QQ群|客服|充值|付费题库|购买|吃饭饭|掉分分|李恒雅|叛逆|未搜索到答案|暂未收录|扫码关注|联系群主/i;
 
 let cacheData = null;
 let cacheIndex = new Map();
@@ -19,15 +19,23 @@ let saveTimer = null;
 let statusListener = null;
 
 const providerHealth = {};
-for (const p of PROVIDERS) {
-  providerHealth[p.id] = {
-    ok: null, msg: '未探测', checkedAt: 0,
-    failures: 0, cooldownUntil: 0,
-    lastStatus: p.kind === 'token' ? 'no-token' : 'idle',
-    lastDetail: p.kind === 'token' ? '未配置 Token' : '待查询',
-    lastLatencyMs: 0, lastQuestionShort: '', lastAt: 0
+function initHealth(id) {
+  return {
+    ok: null, msg: '未探测', checkedAt: 0, failures: 0, cooldownUntil: 0,
+    lastStatus: 'idle', lastDetail: '待查询', lastLatencyMs: 0, lastQuestionShort: '', lastAt: 0
   };
 }
+for (const p of PROVIDERS) providerHealth[p.id] = initHealth(p.id);
+providerHealth.deepseek = initHealth('deepseek');
+providerHealth.local = initHealth('local');
+
+function virtualMeta(id) {
+  if (id === 'deepseek') return { id: 'deepseek', name: 'DeepSeek AI', kind: 'ai' };
+  if (id === 'local') return { id: 'local', name: '本地题库', kind: 'local' };
+  return null;
+}
+
+const customHealth = {};
 
 let stats = { totalQueries: 0, localHits: 0, onlineHits: 0, deepseekCalls: 0, deepseekTokens: 0 };
 
@@ -36,9 +44,26 @@ export function setProviderStatusListener(fn) {
 }
 
 function emitStatus(providerId, patch) {
-  const meta = PROVIDER_MAP.get(providerId);
+  const meta = PROVIDER_MAP.get(providerId) || virtualMeta(providerId) ||
+    (providerId.startsWith('custom_') ? { id: providerId, name: providerId, kind: 'custom' } : null);
+  if (!meta) return;
+  if (providerId.startsWith('custom_')) {
+    if (!customHealth[providerId]) customHealth[providerId] = initHealth(providerId);
+    Object.assign(customHealth[providerId], patch);
+    if (statusListener) {
+      const cfg = loadConfig();
+      const api = (cfg.customApis || []).find((c) => `custom_${c.id}` === providerId);
+      statusListener({
+        providerId, name: api?.name || meta.name, kind: 'custom',
+        status: customHealth[providerId].lastStatus, detail: customHealth[providerId].lastDetail,
+        latencyMs: customHealth[providerId].lastLatencyMs, questionShort: customHealth[providerId].lastQuestionShort,
+        enabled: api ? api.enabled !== false : true
+      });
+    }
+    return;
+  }
+
   const h = providerHealth[providerId];
-  if (!h || !meta) return;
   Object.assign(h, patch);
   if (statusListener) {
     statusListener({
@@ -47,7 +72,7 @@ function emitStatus(providerId, patch) {
       latencyMs: h.lastLatencyMs, questionShort: h.lastQuestionShort,
       ok: h.ok, checkedAt: h.checkedAt,
       tokenConfigured: meta.kind === 'token' ? Boolean(loadConfig().providerTokens[providerId]) : undefined,
-      enabled: Boolean(loadConfig().providerEnabled[providerId])
+      enabled: meta.kind === 'ai' || meta.kind === 'local' ? true : Boolean(loadConfig().providerEnabled[providerId])
     });
   }
 }
@@ -62,13 +87,24 @@ export function getProviderStatuses() {
       cooldownUntil: providerHealth[p.id].cooldownUntil > Date.now() ? providerHealth[p.id].cooldownUntil : 0,
       enabled: Boolean(cfg.providerEnabled[p.id]),
       tokenConfigured: p.kind === 'token' ? Boolean(cfg.providerTokens[p.id]) : undefined,
-      name: p.name,
-      kind: p.kind,
-      siteUrl: p.siteUrl,
-      note: p.note
+      name: p.name, kind: p.kind, siteUrl: p.siteUrl, note: p.note
     };
   }
+  out.deepseek = { ...providerHealth.deepseek, status: providerHealth.deepseek.lastStatus, name: 'DeepSeek AI', kind: 'ai', enabled: Boolean(cfg.deepseekApiKey) };
   return out;
+}
+
+export function getCustomApiStatuses() {
+  const cfg = loadConfig();
+  return (cfg.customApis || []).map((api) => {
+    const id = `custom_${api.id}`;
+    const h = customHealth[id] || initHealth(id);
+    return {
+      providerId: id, id: api.id, name: api.name, url: api.url, method: api.method,
+      tokenConfigured: Boolean(api.token), enabled: api.enabled !== false,
+      status: h.lastStatus, lastDetail: h.lastDetail, lastLatencyMs: h.lastLatencyMs
+    };
+  });
 }
 
 function ensureCacheLoaded() {
@@ -113,6 +149,7 @@ export function getTikuStats() {
   return {
     cacheCount: cacheData.items.length,
     providerStatuses: getProviderStatuses(),
+    customApiStatuses: getCustomApiStatuses(),
     stats: { ...stats }
   };
 }
@@ -160,7 +197,7 @@ export function resolveToOptions(rawAnswer, question, source = '') {
   const parts = splitRawAnswer(rawAnswer).filter((p) => !GARBAGE_RE.test(p));
   if (!parts.length) return null;
 
-  if (q.type === 'fill') {
+  if (q.type === 'fill' || q.type === 'essay') {
     const texts = parts.map((p) => p.replace(/[【】]/g, '').trim());
     return { letters: [], texts, confidence: 0.85 };
   }
@@ -247,38 +284,34 @@ function localLookup(question, config) {
   ensureCacheLoaded();
   const normStem = normalizeText(question.stem);
   if (!normStem) return null;
-  const exact = cacheIndex.get(normStem);
-  if (exact) {
-    if (!question.courseKey || !exact.courseKeys?.length || exact.courseKeys.includes(question.courseKey)) {
-      return { ...exact };
-    }
-  }
-  if (cacheData.items.length > 8000) return exact ? { ...exact } : null;
-  const threshold = config.similarityThreshold || 0.92;
-  let best = null;
-  let bestScore = 0;
-  for (const item of cacheData.items) {
-    if (question.courseKey && item.courseKeys?.length && !item.courseKeys.includes(question.courseKey)) continue;
-    if (Math.abs(item.normStem.length - normStem.length) / Math.max(item.normStem.length, normStem.length) > 0.2) continue;
-    const score = textSimilarity(question.stem, item.stem);
-    if (score >= threshold && score > bestScore) {
-      if (item.options?.length && question.options?.length) {
-        const optSet = question.options.map((o) => normalizeText(o));
-        const itemTexts = item.texts || [];
-        if (itemTexts.length && itemTexts.every((t) => optSet.some((o) => o === normalizeText(t) || textSimilarity(t, o) > 0.95))) {
-          best = item;
-          bestScore = score;
-        }
-      } else {
+  const exactRaw = cacheIndex.get(normStem);
+  const exact = exactRaw && (!question.courseKey || !exactRaw.courseKeys?.length || exactRaw.courseKeys.includes(question.courseKey)) ? exactRaw : null;
+  let chosen = exact;
+
+  if (!chosen && cacheData.items.length <= 8000) {
+    const threshold = config.similarityThreshold || 0.92;
+    let best = null;
+    let bestScore = 0;
+    for (const item of cacheData.items) {
+      if (question.courseKey && item.courseKeys?.length && !item.courseKeys.includes(question.courseKey)) continue;
+      if (Math.abs(item.normStem.length - normStem.length) / Math.max(item.normStem.length, normStem.length) > 0.2) continue;
+      const score = textSimilarity(question.stem, item.stem);
+      if (score >= threshold && score > bestScore) {
         best = item;
         bestScore = score;
       }
     }
+    chosen = best;
   }
-  if (!best) return exact ? { ...exact } : null;
-  const remapped = resolveToOptions(best.texts?.length ? best.texts : best.letters, question, best.source);
-  if (!remapped) return null;
-  return { ...best, ...remapped };
+  if (!chosen) return null;
+
+  // 防选项乱序 bug：只要当前是选择题且有缓存文字答案，统一按文字对当前选项重映射，绝不直接套旧字母
+  const hasOptionsNow = question.options && question.options.length > 0 && question.type !== 'fill' && question.type !== 'judge' && question.type !== 'essay';
+  if (hasOptionsNow && chosen.texts?.length) {
+    const remapped = resolveToOptions(chosen.texts, question, 'local');
+    if (remapped && remapped.letters.length) return { ...chosen, ...remapped };
+  }
+  return { ...chosen };
 }
 
 function saveToLocalCache(question, resolved, source) {
@@ -307,66 +340,98 @@ function saveToLocalCache(question, resolved, source) {
   scheduleSave();
 }
 
-function isMissError(msg) {
-  return /未搜索到|未命中|未返回检索结果|相似度不足|空答案|未解析到答案|无解析答案/.test(msg);
-}
-
 function isRateLimitError(msg) {
-  return /流量过大|限流|频繁|429|超出每日限额|额度不足|点数不足/.test(msg);
+  return /流控|限额|流量过大|限流|频繁|速度太快|并发限制|忙不过|429|HTTP 403|HTTP 429/i.test(msg);
 }
 
-function orderedCandidates(question, opts, config) {
+function isMissError(msg) {
+  return /未搜索到|未命中|未收录|未返回检索结果|相似度不足|空答案|未解析到答案|无解析答案|摘要未明确给出答案|网页搜索未返回结果/i.test(msg);
+}
+
+function orderedCandidates(opts, config) {
   const freeEnabled = FREE_PROVIDER_IDS.filter((id) => config.providerEnabled[id] !== false);
   const tokenEnabled = TOKEN_PROVIDER_IDS.filter((id) => config.providerEnabled[id] !== false && Boolean(config.providerTokens[id]));
-  let order = [...DEFAULT_FREE_ORDER.filter((id) => freeEnabled.includes(id)), ...freeEnabled.filter((id) => !DEFAULT_FREE_ORDER.includes(id)),
-    ...DEFAULT_TOKEN_ORDER.filter((id) => tokenEnabled.includes(id))];
+  const customEnabled = (config.customApis || []).filter((c) => c.enabled !== false).map((c) => `custom_${c.id}`);
+  let order = [
+    ...DEFAULT_FREE_ORDER.filter((id) => freeEnabled.includes(id)),
+    ...freeEnabled.filter((id) => !DEFAULT_FREE_ORDER.includes(id)),
+    ...customEnabled,
+    ...DEFAULT_TOKEN_ORDER.filter((id) => tokenEnabled.includes(id))
+  ];
   if (Array.isArray(opts.providerOrder) && opts.providerOrder.length) {
-    const preferred = opts.providerOrder.filter((id) => freeEnabled.includes(id) || tokenEnabled.includes(id));
+    const validSet = new Set([...freeEnabled, ...tokenEnabled, ...customEnabled]);
+    const preferred = opts.providerOrder.filter((id) => validSet.has(id));
     order = [...preferred, ...order.filter((id) => !preferred.includes(id))];
   }
-  return { freeEnabled, tokenEnabled, order };
+  return { freeEnabled, tokenEnabled, customEnabled, order };
 }
 
 export async function solveQuestion(question, log = () => {}, opts = {}) {
   const config = loadConfig();
   stats.totalQueries++;
   const trace = [];
-  const qShort = question.stem.slice(0, 24);
+  const qShort = cleanStemForQuery(question.stem).slice(0, 24);
 
   // 1. 本地题库
-  const tLocal = Date.now();
   const local = localLookup(question, config);
   if (local && (local.letters?.length || local.texts?.length)) {
-    let letters = local.letters || [];
-    let texts = local.texts || [];
-    if (!letters.length && texts.length && question.type !== 'fill' && question.options?.length) {
-      const remapped = resolveToOptions(texts, question, 'local');
-      if (remapped) {
-        letters = remapped.letters;
-        if (remapped.texts.length) texts = remapped.texts;
-      }
-    }
     stats.localHits++;
-    trace.push({ providerId: 'local', name: '本地题库', status: 'hit', detail: '本地直接命中（未发在线查询）', latencyMs: Date.now() - tLocal });
+    trace.push({ providerId: 'local', name: '本地题库', status: 'hit', detail: '本地直接命中（未发在线查询）', latencyMs: 0 });
+    emitStatus('local', { lastStatus: 'hit', lastDetail: `本地命中：${qShort}`, lastQuestionShort: qShort });
+    const label = local.source === 'import' ? '导入题库'
+      : local.source === 'deepseek' || local.source === 'online' ? `本地缓存(${PROVIDER_MAP[local.originProvider]?.name || '已沉淀'})`
+      : '本地缓存';
     return {
       found: true,
-      source: local.source === 'deepseek' || local.source === 'online' ? 'local-cache' : local.source,
-      sourceLabel: local.source === 'import' ? '导入题库' : local.source === 'deepseek' || local.source === 'online' ? `本地缓存(${PROVIDER_MAP[local.originProvider]?.name || '已沉淀'})` : '本地缓存',
-      letters, texts,
+      source: local.source === 'import' ? 'import' : 'local-cache',
+      sourceLabel: label,
+      letters: local.letters || [],
+      texts: local.texts || [],
       confidence: local.confidence ?? 0.98,
       trace
     };
   }
 
-  // 2. 在线题库供应商
-  const { freeEnabled, tokenEnabled, order } = orderedCandidates(question, opts, config);
-  for (const id of freeEnabled) {
-    if (!order.includes(id)) order.push(id);
-  }
+  // 2. 在线题库供应商（带题干变体重试：标准清洗 -> 括号占位统一版）
+  const { freeEnabled, tokenEnabled, customEnabled, order } = orderedCandidates(opts, config);
+  const customMap = new Map((config.customApis || []).map((c) => [`custom_${c.id}`, c]));
 
   if (!opts.onlineDisabled) {
     const disabledFree = FREE_PROVIDER_IDS.filter((id) => !order.includes(id));
     for (const id of [...order, ...disabledFree]) {
+      if (id.startsWith('custom_')) {
+        const api = customMap.get(id);
+        if (!api) continue;
+        const meta = { name: api.name, kind: 'custom' };
+        if (api.enabled === false || !customEnabled.includes(id)) {
+          trace.push({ providerId: id, name: api.name, status: 'disabled', detail: '已停用', latencyMs: 0 });
+          emitStatus(id, { lastStatus: 'disabled', lastDetail: '已停用' });
+          continue;
+        }
+        emitStatus(id, { lastStatus: 'querying', lastDetail: '查询中...', lastQuestionShort: qShort });
+        const start = Date.now();
+        try {
+          const raw = await queryCustomApi(api, { ...question, stem: queryVariants(question.stem)[0] });
+          const latency = Date.now() - start;
+          const resolved = resolveToOptions(raw, question, 'custom');
+          if (resolved && (resolved.letters.length || resolved.texts.length)) {
+            emitStatus(id, { lastStatus: 'hit', lastDetail: `命中（自定义接口，${latency}ms）`, lastLatencyMs: latency, ok: true });
+            trace.push({ providerId: id, name: api.name, status: 'hit', detail: `命中（${latency}ms）`, latencyMs: latency });
+            saveToLocalCache(question, resolved, id);
+            stats.onlineHits++;
+            return { found: true, source: id, sourceLabel: meta.name, ...resolved, trace };
+          }
+          emitStatus(id, { lastStatus: 'miss', lastDetail: '自定义接口答案无法映射选项', lastLatencyMs: latency, ok: true });
+          trace.push({ providerId: id, name: api.name, status: 'miss', detail: `无法映射（${latency}ms）`, latencyMs: latency });
+        } catch (err) {
+          const msg = err.name === 'AbortError' ? '自定义接口超时（>8s）' : (err.message || '请求失败');
+          const st = isRateLimitError(msg) ? 'ratelimit' : (isMissError(msg) ? 'miss' : 'error');
+          emitStatus(id, { lastStatus: st, lastDetail: msg.slice(0, 40), lastLatencyMs: Date.now() - start, ok: st === 'miss' });
+          trace.push({ providerId: id, name: api.name, status: st, detail: `${msg.slice(0, 35)}（${Date.now() - start}ms）`, latencyMs: Date.now() - start });
+        }
+        continue;
+      }
+
       const meta = PROVIDER_MAP.get(id);
       if (!meta) continue;
       const isTokenKind = meta.kind === 'token';
@@ -375,9 +440,8 @@ export async function solveQuestion(question, log = () => {}, opts = {}) {
         emitStatus(id, { lastStatus: 'disabled', lastDetail: '已在 WebUI 关闭' });
         continue;
       }
-      if (isTokenKind && !tokenEnabled.includes(id)) {
-        continue;
-      }
+      if (isTokenKind && !tokenEnabled.includes(id)) continue;
+
       const h = providerHealth[id];
       if (h.cooldownUntil > Date.now()) {
         const remain = Math.ceil((h.cooldownUntil - Date.now()) / 1000);
@@ -386,83 +450,120 @@ export async function solveQuestion(question, log = () => {}, opts = {}) {
         continue;
       }
 
+      const variants = queryVariants(question.stem, question.options).slice(0, 2);
       emitStatus(id, { lastStatus: 'querying', lastDetail: '查询中...', lastQuestionShort: qShort });
-      const start = Date.now();
-      try {
-        const token = isTokenKind ? config.providerTokens[id] : (id === 'icodef' ? (config.providerTokens.icodef || '') : '');
-        const raw = await queryProviderById(id, question, token);
-        const latency = Date.now() - start;
-        const resolved = resolveToOptions(raw, meta ? question : question, id);
-        if (resolved && (resolved.letters.length || resolved.texts.length)) {
-          h.ok = true; h.failures = 0; h.msg = '正常';
-          emitStatus(id, { lastStatus: 'hit', lastDetail: `命中：${resolved.texts.join(' / ').slice(0, 30) || resolved.letters.join('')}`, lastLatencyMs: latency, ok: true, msg: '正常' });
-          trace.push({ providerId: id, name: meta.name, status: 'hit', detail: `命中（${latency}ms）`, latencyMs: latency });
-          saveToLocalCache(question, resolved, id);
-          stats.onlineHits++;
-          return {
-            found: true,
-            source: id,
-            sourceLabel: meta.name,
-            ...resolved,
-            latencyMs: latency,
-            trace
-          };
-        }
-        h.ok = true; h.msg = '接口正常（本题未命中）';
-        emitStatus(id, { lastStatus: 'miss', lastDetail: '返回结果无法映射到当前选项', lastLatencyMs: latency, ok: true });
-        trace.push({ providerId: id, name: meta.name, status: 'miss', detail: `答案无法映射（${latency}ms）`, latencyMs: latency });
-      } catch (err) {
-        const latency = Date.now() - start;
-        const msg = err.name === 'AbortError' ? `超时（>${Math.round(meta.timeoutMs / 1000)}s）` : (err.message || '请求失败');
-        if (isMissError(msg)) {
-          h.ok = true; h.msg = '接口正常';
-          h.failures = 0;
-          emitStatus(id, { lastStatus: 'miss', lastDetail: '未搜到该题', lastLatencyMs: latency, ok: true, msg: '接口正常' });
-          trace.push({ providerId: id, name: meta.name, status: 'miss', detail: `未命中（${latency}ms）`, latencyMs: latency });
-        } else if (isRateLimitError(msg)) {
-          h.cooldownUntil = Date.now() + 90 * 1000;
-          emitStatus(id, { lastStatus: 'ratelimit', lastDetail: `限流冷却 90s：${msg}`, lastLatencyMs: latency, ok: true });
-          trace.push({ providerId: id, name: meta.name, status: 'ratelimit', detail: `限流（${latency}ms），冷却90s`, latencyMs: latency });
-          log(`题库 [${meta.name}] 触发限流，临时冷却 90 秒`, 'warn');
-        } else {
-          h.failures++;
-          if (h.failures >= 3) {
-            h.cooldownUntil = Date.now() + 10 * 60 * 1000;
+      const totalStart = Date.now();
+      let hitResult = null;
+      let lastMissDetail = '';
+      let lastMissStatus = 'miss';
+      let stopThisProvider = false;
+
+      for (let vi = 0; vi < variants.length && !stopThisProvider; vi++) {
+        const qForApi = { ...question, stem: variants[vi] };
+        const start = Date.now();
+        try {
+          const token = isTokenKind ? config.providerTokens[id] : (id === 'icodef' || id === 'icodef_go' ? (config.providerTokens[id] || '') : '');
+          const raw = await queryProviderById(id, qForApi, token);
+          const latency = Date.now() - start;
+          const resolved = resolveToOptions(raw, question, id);
+          if (resolved && (resolved.letters.length || resolved.texts.length)) {
+            hitResult = { raw, resolved, latency, variantIndex: vi };
+            break;
           }
-          h.ok = false; h.msg = msg;
-          emitStatus(id, { lastStatus: 'error', lastDetail: msg.slice(0, 50), lastLatencyMs: latency, ok: false, msg });
-          trace.push({ providerId: id, name: meta.name, status: 'error', detail: `${msg.slice(0, 40)}（${latency}ms）`, latencyMs: latency });
-          log(`免费/在线题库 [${meta.name}] 查询异常：${msg}${h.cooldownUntil > Date.now() ? '（连续故障，进入 10 分钟冷却）' : ''}`, 'warn');
+          lastMissDetail = '返回结果无法映射选项';
+          lastMissStatus = 'miss';
+        } catch (err) {
+          const msg = err.name === 'AbortError' ? `超时（>${Math.round(meta.timeoutMs / 1000)}s）` : (err.message || '请求失败');
+          // 先判流控，再判未命中（避免含多个关键词的流控文案被误判成普通未命中）
+          if (isRateLimitError(msg)) {
+            lastMissDetail = msg;
+            lastMissStatus = 'ratelimit';
+            stopThisProvider = true; // 流控时不再用变体重试刺激服务器
+          } else if (isMissError(msg)) {
+            lastMissDetail = '未搜到该题';
+            lastMissStatus = 'miss';
+          } else {
+            lastMissDetail = msg;
+            lastMissStatus = 'error';
+            // 网络/服务器错误换一个变体再试一次意义不大，直接停止该供应商
+            stopThisProvider = true;
+          }
         }
+      }
+
+      const totalLatency = Date.now() - totalStart;
+      if (hitResult) {
+        h.ok = true; h.failures = 0; h.msg = '正常'; h.cooldownUntil = 0;
+        emitStatus(id, { lastStatus: 'hit', lastDetail: `命中：${hitResult.resolved.texts.join(' / ').slice(0, 28) || hitResult.resolved.letters.join('')}`, lastLatencyMs: totalLatency, ok: true, msg: '正常' });
+        trace.push({ providerId: id, name: meta.name, status: 'hit', detail: `命中（${totalLatency}ms${hitResult.variantIndex > 0 ? '，变体重试' : ''}）`, latencyMs: totalLatency });
+        saveToLocalCache(question, hitResult.resolved, id);
+        stats.onlineHits++;
+        return {
+          found: true, source: id, sourceLabel: meta.name,
+          ...hitResult.resolved, latencyMs: totalLatency, trace
+        };
+      }
+
+      if (lastMissStatus === 'ratelimit') {
+        const cdMs = /限额|超出每日/.test(lastMissDetail) ? 30 * 60 * 1000 : 90 * 1000;
+        h.cooldownUntil = Date.now() + cdMs;
+        h.msg = lastMissDetail;
+        emitStatus(id, { lastStatus: 'ratelimit', lastDetail: `限流冷却 ${Math.round(cdMs / 60000)} 分钟：${lastMissDetail.slice(0, 30)}`, lastLatencyMs: totalLatency, ok: true });
+        trace.push({ providerId: id, name: meta.name, status: 'ratelimit', detail: `限流冷却`, latencyMs: totalLatency });
+        log(`题库 [${meta.name}] 触发限流：${lastMissDetail.slice(0, 50)}，临时冷却`, 'warn');
+      } else if (lastMissStatus === 'miss') {
+        h.ok = true; h.msg = '接口正常'; h.failures = 0;
+        emitStatus(id, { lastStatus: 'miss', lastDetail: lastMissDetail || '未搜到该题', lastLatencyMs: totalLatency, ok: true, msg: '接口正常' });
+        trace.push({ providerId: id, name: meta.name, status: 'miss', detail: `未命中（${totalLatency}ms）`, latencyMs: totalLatency });
+      } else {
+        h.failures++;
+        if (h.failures >= 3) h.cooldownUntil = Date.now() + 10 * 60 * 1000;
+        h.ok = false; h.msg = lastMissDetail;
+        emitStatus(id, { lastStatus: 'error', lastDetail: lastMissDetail.slice(0, 50), lastLatencyMs: totalLatency, ok: false, msg: lastMissDetail });
+        trace.push({ providerId: id, name: meta.name, status: 'error', detail: `${lastMissDetail.slice(0, 36)}（${totalLatency}ms）`, latencyMs: totalLatency });
+        log(`题库 [${meta.name}] 查询异常：${lastMissDetail.slice(0, 60)}`, 'warn');
       }
     }
   }
 
-  // 3. DeepSeek 兜底
+  // 3. DeepSeek 兜底（可选附带 Bing 网页检索资料）
   if (!opts.skipDeepSeek && config.deepseekApiKey) {
     stats.deepseekCalls++;
-    emitStatus('deepseek', {});
-    const ds = await queryDeepSeek(question, config, log);
+    let webCtx = [];
+    if (config.deepseekWebSearch !== false) {
+      try {
+        const items = await bingSearch(cleanStemForQuery(question.stem).slice(0, 42), 4);
+        webCtx = items.map((i) => `${i.title}：${i.text}`).filter(Boolean);
+        if (webCtx.length) log(`题库未命中，已为 DeepSeek 附带 ${webCtx.length} 条网页检索资料辅助判断`);
+      } catch (err) {
+        log(`Bing 网页检索辅助失败（不影响直接问 DeepSeek）：${err.message}`, 'warn');
+      }
+    }
+    emitStatus('deepseek', { lastStatus: 'querying', lastDetail: webCtx.length ? `AI 作答中（附 ${webCtx.length} 条网页资料）` : 'AI 作答中...', lastQuestionShort: qShort });
+    const ds = await queryDeepSeek(question, config, log, webCtx);
     if (ds.ok) {
       stats.deepseekTokens += ds.usage?.total_tokens || 0;
       const resolved = resolveToOptions(ds.answers, question, 'deepseek');
       if (resolved && (resolved.letters.length || resolved.texts.length)) {
         saveToLocalCache(question, resolved, 'deepseek');
+        emitStatus('deepseek', { lastStatus: 'hit', lastDetail: `AI 解答成功（${ds.latencyMs}ms${webCtx.length ? '，含网页参考' : ''}）`, lastLatencyMs: ds.latencyMs });
         trace.push({ providerId: 'deepseek', name: 'DeepSeek AI', status: 'hit', detail: `AI 解答（${ds.latencyMs}ms）`, latencyMs: ds.latencyMs });
         return { found: true, source: 'deepseek', sourceLabel: 'DeepSeek AI', confidence: 0.88, ...resolved, trace };
       }
+      emitStatus('deepseek', { lastStatus: 'error', lastDetail: 'AI 答案无法映射选项', lastLatencyMs: ds.latencyMs });
       trace.push({ providerId: 'deepseek', name: 'DeepSeek AI', status: 'error', detail: 'AI 答案无法映射选项', latencyMs: ds.latencyMs });
       return { found: false, error: 'DeepSeek 返回的答案与当前选项无法对应', sourceLabel: 'DeepSeek AI', trace };
     }
+    emitStatus('deepseek', { lastStatus: 'error', lastDetail: ds.error.slice(0, 50), lastLatencyMs: ds.latencyMs });
     trace.push({ providerId: 'deepseek', name: 'DeepSeek AI', status: 'error', detail: ds.error.slice(0, 50), latencyMs: ds.latencyMs });
     log(ds.error, 'error');
     return { found: false, error: ds.error, sourceLabel: 'DeepSeek AI', trace };
   }
 
-  return { found: false, error: '各题库均未命中，且未配置或未启用 DeepSeek 兜底', sourceLabel: '无', trace };
+  emitStatus('deepseek', { lastStatus: 'idle', lastDetail: config.deepseekApiKey ? '未触发（题库已命中或跳过）' : '未配置 Key' });
+  return { found: false, error: '各题库均未命中，且未配置 DeepSeek 兜底', sourceLabel: '无', trace };
 }
 
-// 课程题库预检：只查题库本身（不调 DeepSeek、不读本地缓存），测每个供应商对本课程样本题的命中率
 export async function precheckProvidersForQuestions(questions, log = () => {}) {
   const cfg = loadConfig();
   const freeIds = FREE_PROVIDER_IDS.filter((id) => cfg.providerEnabled[id] !== false);
@@ -473,7 +574,7 @@ export async function precheckProvidersForQuestions(questions, log = () => {}) {
 
   await Promise.all(ids.map(async (id) => {
     const meta = PROVIDER_MAP.get(id);
-    const token = meta.kind === 'token' ? cfg.providerTokens[id] : (id === 'icodef' ? (cfg.providerTokens.icodef || '') : '');
+    const token = meta.kind === 'token' ? cfg.providerTokens[id] : ((id === 'icodef' || id === 'icodef_go') ? (cfg.providerTokens[id] || '') : '');
     let hits = 0;
     let tested = 0;
     let totalLatency = 0;
@@ -487,14 +588,15 @@ export async function precheckProvidersForQuestions(questions, log = () => {}) {
         tested++;
         const start = Date.now();
         try {
-          const raw = await queryProviderById(id, q, token);
+          const raw = await queryProviderById(id, { ...q, stem: queryVariants(q.stem)[0] }, token);
           totalLatency += Date.now() - start;
           const resolved = resolveToOptions(raw, q, id);
           if (resolved && (resolved.letters.length || resolved.texts.length)) hits++;
           else lastErr = '答案格式无法映射选项';
         } catch (err) {
           totalLatency += Date.now() - start;
-          lastErr = isMissError(err.message) ? '' : (err.message || '错误');
+          const msg = err.message || '错误';
+          lastErr = isRateLimitError(msg) ? `限流/流控（${msg.slice(0, 18)}）` : (isMissError(msg) ? '' : msg);
         }
         done++;
         emitStatus(id, { lastStatus: 'querying', lastDetail: `课程预检中（${done}/${sample.length}），已命中 ${hits}`, lastQuestionShort: q.stem.slice(0, 20) });
@@ -521,21 +623,20 @@ export async function precheckProvidersForQuestions(questions, log = () => {}) {
 }
 
 export async function probePublicProviders(force = false) {
-  const sample = [{ stem: '中国的首都是哪里', type: 'single', options: ['北京', '上海', '广州', '深圳'] }];
+  void force;
+  const sample = { stem: '中国的首都是哪里', type: 'single', options: ['北京', '上海', '广州', '深圳'] };
   const freeIds = ['icodef', 'buguake', 'muketool'];
   await Promise.all(freeIds.map(async (id) => {
-    const meta = PROVIDER_MAP.get(id);
     const start = Date.now();
     emitStatus(id, { lastStatus: 'querying', lastDetail: '接口探活中...', lastQuestionShort: '探活测试题' });
     try {
-      await queryProviderById(id, sample[0], '');
+      await queryProviderById(id, sample, '');
       emitStatus(id, { lastStatus: 'idle', lastDetail: `探活在线（${Date.now() - start}ms）`, lastLatencyMs: Date.now() - start, ok: true, msg: '可用', checkedAt: Date.now() });
     } catch (err) {
-      const isMiss = isMissError(err.message);
-      emitStatus(id, { lastStatus: isMiss ? 'idle' : 'error', lastDetail: isMiss ? `在线（探活题未命中，${Date.now() - start}ms）` : `探活失败：${err.message}`, lastLatencyMs: Date.now() - start, ok: isMiss, msg: isMiss ? '可用' : err.message, checkedAt: Date.now() });
+      const isMiss = !isRateLimitError(err.message) && isMissError(err.message);
+      emitStatus(id, { lastStatus: isMiss ? 'idle' : 'error', lastDetail: isMiss ? `在线（探活题未命中）` : `探活失败：${err.message.slice(0, 40)}`, lastLatencyMs: Date.now() - start, ok: isMiss, msg: isMiss ? '可用' : err.message, checkedAt: Date.now() });
     }
   }));
-  void force;
   return getProviderStatuses();
 }
 
@@ -552,7 +653,7 @@ export async function importTikuText(text, format = 'auto') {
       if (!stem || answer === undefined) continue;
       records.push(buildImportRecord(stem, answer, row.type));
     }
-  } else if (format === 'csv' || (format === 'auto' && trimmed.includes(',') && trimmed.split('\n')[0].includes(','))) {
+  } else if (format === 'csv' || (format === 'auto' && looksLikeCsv(trimmed))) {
     const lines = trimmed.split(/\r?\n/).filter(Boolean);
     for (const line of lines) {
       const cells = parseCsvLine(line);
@@ -579,6 +680,12 @@ export async function importTikuText(text, format = 'auto') {
   return added;
 }
 
+function looksLikeCsv(trimmed) {
+  if (trimmed.includes('=')) return false;
+  const lines = trimmed.split(/\r?\n/).filter(Boolean);
+  return lines.length >= 2 && lines.slice(0, 2).every((l) => l.includes(','));
+}
+
 function buildImportRecord(stem, answer, typeRaw) {
   const s = String(stem).trim();
   if (!s) return null;
@@ -587,7 +694,7 @@ function buildImportRecord(stem, answer, typeRaw) {
     const t = String(typeRaw).toLowerCase();
     if (t.includes('多') || t === 'multiple' || t === '1') type = 'multiple';
     else if (t.includes('判') || t === 'judge' || t === '3') type = 'judge';
-    else if (t.includes('填') || t === 'fill' || t === '2') type = 'fill';
+    else if (t.includes('填') || t === 'fill' || t === '2' || t === 'completion') type = 'fill';
   }
   const parts = splitRawAnswer(answer);
   const normStem = normalizeText(s);

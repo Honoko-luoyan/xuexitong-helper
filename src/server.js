@@ -332,6 +332,13 @@ export async function startServer(options = {}) {
 
   function handleMockApi(req, res, urlObj, bodyRawPromise) {
     const p = urlObj.pathname;
+    if (p === '/mock-custom/tiku') {
+      return bodyRawPromise.then((b) => {
+        const q = String(b.question || '');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ code: 1, data: { answer: q.includes('媒介素养') ? '跨学科媒介素养核心能力' : '北京' } }));
+      });
+    }
     if (p === '/mock/heartbeat' && req.method === 'POST') {
       return bodyRawPromise.then((b) => {
         const jobId = String(b.job || urlObj.searchParams.get('job') || 'J1');
@@ -357,6 +364,16 @@ export async function startServer(options = {}) {
       return bodyRawPromise.then((b) => {
         mockState.exams = mockState.exams || { E1: { submitted: false } };
         mockState.exams[b.examId || 'E1'] = { submitted: true, answers: b.answers || [] };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    }
+    if (p === '/mock/api/realquiz-state' && req.method === 'POST') {
+      return bodyRawPromise.then((b) => {
+        mockState.realQuiz = mockState.realQuiz || { submitted: false, confirmed: false, saved: false };
+        if (b.action === 'submit') mockState.realQuiz.submitBtn = (mockState.realQuiz.submitBtn || 0) + 1;
+        if (b.action === 'confirm') { mockState.realQuiz.submitted = true; mockState.realQuiz.confirmed = true; }
+        if (b.action === 'save') mockState.realQuiz.saved = true;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
       });
@@ -396,25 +413,60 @@ export async function startServer(options = {}) {
       return htmlSend(`<html><body><input type="hidden" id="enc" value="enc_mock_123" /><input type="hidden" id="openc" value="1" />
         <ul><li><a href="${origin}/mock-cx/examlist?courseid=1001&clazzid=2001">考试</a></li></ul></body></html>`);
     }
+    if (p === '/mock-cx/reset-doc') {
+      mockState.D104 = { type: 'document', passed: false };
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+
+    if (p === '/mock-cx/ananas/job/document' || p === '/mock-cx/ananas/job/readv2') {
+      mockState.ananasCalls = (mockState.ananasCalls || 0) + 1;
+      if (urlObj.searchParams.get('jobid') === 'D104') {
+        mockState.D104 = mockState.D104 || { type: 'document' };
+        mockState.D104.passed = true;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ status: 1, msg: p.endsWith('readv2') ? '阅读任务学习成功' : '文档任务完成成功' }));
+      return;
+    }
+
     if (p === '/mock-cx/studentcourse') {
-      const s101 = Boolean(mockState.J101?.passed);
+      const sJ101 = Boolean(mockState.J101?.passed);
+      const sD104 = Boolean(mockState.D104?.passed);
+      const done101 = (sJ101 ? 1 : 0) + (sD104 ? 1 : 0);
+      const done101All = done101 === 2;
       const s102 = Boolean(mockState.W102?.submitted);
-      const l103 = !(s101 && s102);
+      const l103 = !(sJ101 && s102);
       const s103 = Boolean(mockState.W103?.submitted);
-      const doneTasks = (s101 ? 1 : 0) + (s102 ? 1 : 0) + (s103 ? 1 : 0);
+      const doneAll = done101 + (s102 ? 1 : 0) + (s103 ? 1 : 0);
       const tip = (done, locked) => (done ? '已完成' : locked ? '未开放' : '');
-      const item = (id, title, count, done, locked) =>
-        `<li><div id="cur${id}"><input type="hidden" class="knowledgeJobCount" value="${count}" /><a class="clicktitle">${title}</a><span class="bntHoverTips">${tip(done, locked)}</span></div></li>`;
+      const tip101 = done101All ? '已完成' : (done101 > 0 ? `已完成${done101}/2个任务点` : '');
+      const item101 = `<li><div id="cur101"><input type="hidden" class="knowledgeJobCount" value="2" /><input type="hidden" class="jobUnfinishCount" value="${2 - done101}" /><a class="clicktitle">1.1 绪论视频与PDF讲义</a><span class="bntHoverTips">${tip101}</span></div></li>`;
+      const item102 = `<li><div id="cur102"><input type="hidden" class="knowledgeJobCount" value="1" /><input type="hidden" class="jobUnfinishCount" value="${s102 ? 0 : 1}" /><a class="clicktitle">1.2 第一章章节测验</a><span class="bntHoverTips">${tip(s102, false)}</span></div></li>`;
+      const item103 = `<li><div id="cur103"><input type="hidden" class="knowledgeJobCount" value="1" /><input type="hidden" class="jobUnfinishCount" value="${s103 ? 0 : 1}" /><a class="clicktitle">2.1 闯关进阶测验</a><span class="bntHoverTips">${tip(s103, l103)}</span></div></li>`;
       return htmlSend(`<html><body>
-        <div>已完成任务点: <span>${doneTasks}</span>/${3}</div>
+        <div>已完成任务点: <span class="color1"><b>${doneAll}</b></span> / <span>${4}</span></div>
         <div class="chapter_unit"><div class="newCatalog_name">第一章 基础单元</div>
-          ${item('101', '1.1 绪论与导学视频', 1, s101, false)}
-          ${item('102', '1.2 第一章章节测验', 1, s102, false)}
+          ${item101}${item102}
         </div>
         <div class="chapter_unit"><div class="newCatalog_name">第二章 进阶单元</div>
-          ${item('103', '2.1 闯关进阶测验', 1, s103, l103)}
+          ${item103}
         </div></body></html>`);
     }
+    if (p === '/mock-cx/all-types-cards') {
+      const atts = [
+        { job: 1, jobid: 'T_v', type: 'video', objectId: 'ov', isPassed: '0', property: { name: '普通视频', module: 'insertvideo' } },
+        { job: 1, jobid: 'T_a', type: 'audio', objectId: 'oa', isPassed: 1, property: { name: '音频任务', module: 'insertaudio' } },
+        { job: 1, jobid: 'T_d', type: 'document', isPassed: undefined, property: { name: '讲义.pdf', module: 'insertdoc' } },
+        { jobid: 'T_r', type: 'read', job: 1, property: { title: '延伸阅读', module: 'insertbook', read: true } },
+        { job: 1, jobid: 'T_l', type: 'live', property: { title: '直播回放', liveId: 'L99' } },
+        { jobid: 'W_special', type: 'workid', property: { title: '特殊作业', _jobid: 'work-777' } },
+        { job: 0, type: 'video', objectId: 'non_task_obj', isPassed: false, property: { name: '非任务点嵌入宣传视频', module: 'insertvideo' } }
+      ];
+      const mArgJson = JSON.stringify({ defaults: { knowledgeid: '999' }, attachments: atts });
+      return htmlSend(`<script>var mArg=${mArgJson};</script>`);
+    }
+
     if (p === '/mock-cx/cards') {
       const kid = q('knowledgeid');
       const num = Number(q('num', '0'));
@@ -423,13 +475,17 @@ export async function startServer(options = {}) {
       }
       let attachments = [];
       if (kid === '101') {
-        attachments = [{ job: { jobid: 'J101' }, jobid: 'J101', type: 'video', mid: 'm101', objectId: 'objJ101', isPassed: Boolean(mockState.J101?.passed), property: { name: '绪论导学.mp4' } }];
+        attachments = [
+          { job: { jobid: 'J101' }, jobid: 'J101', type: 'video', mid: 'm101', objectId: 'objJ101', isPassed: Boolean(mockState.J101?.passed), property: { name: '绪论导学.mp4' } },
+          { job: 1, jobid: 'D104', type: 'document', isPassed: mockState.D104?.passed ? '1' : '0', jtoken: 'jtoken_doc_104', otherInfo: 'nodeId_101-cardD104', property: { name: '课程讲义.pdf', isPass: mockState.D104?.passed ? '1' : '0' } }
+        ];
       } else if (kid === '102') {
-        attachments = [{ jobid: 'W102', type: 'workid', isPassed: Boolean(mockState.W102?.submitted), property: { title: '第一章测验', _jobid: 'work-102' } }];
+        // 非媒体作业卡片不带 isPassed 字段（与超星真实 mArg 一致），完成与否由小节 jobUnfinishCount 体现
+        attachments = [{ jobid: 'W102', type: 'workid', property: { title: '第一章测验', _jobid: 'work-102' } }];
       } else if (kid === '103') {
         const locked = !(mockState.J101?.passed && mockState.W102?.submitted);
         if (locked) return htmlSend('<div>章节未开放</div>');
-        attachments = [{ jobid: 'W103', type: 'workid', isPassed: Boolean(mockState.W103?.submitted), property: { title: '闯关进阶测验', _jobid: 'work-103' } }];
+        attachments = [{ jobid: 'W103', type: 'workid', property: { title: '闯关进阶测验', _jobid: 'work-103' } }];
       }
       const mArgJson = JSON.stringify({ defaults: { knowledgeid: kid, cardid: '1' }, attachments }).replace(/</g, '\\u003c');
       return htmlSend(`<script>var mArg=${mArgJson};</script>`);
@@ -438,8 +494,25 @@ export async function startServer(options = {}) {
       const cid = q('chapterId', '101');
       const jobMap = { '101': 'J101', '102': 'W102', '103': 'W103' };
       const job = jobMap[cid] || 'J101';
+      const iconJobId = cid === '101' ? 'D104' : job;
+      const frameSrc = `/mock/card?job=${job}`;
       return htmlSend(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>章节学习页 ${cid}</title></head><body style="margin:0">
-        <iframe name="jobFrame" src="/mock/card?job=${job}" style="width:100%;height:95vh;border:0;"></iframe></body></html>`);
+        <div class="ans-job-icon" id="icon_${iconJobId}" data-jobid="${iconJobId}" jobid="${iconJobId}" style="width:48px;height:32px;background:#dde;padding:6px;">文档/任务图标</div>
+        <iframe name="jobFrame" src="${frameSrc}" style="width:100%;height:90vh;border:0;"></iframe>
+        <script>
+          window.__docClickCount = 0;
+          document.getElementById('icon_${iconJobId}').addEventListener('click', () => {
+            window.__docClickCount++;
+            const m = document.createElement('div');
+            m.className = 'layui-layer';
+            m.id = 'mockDocModal';
+            m.style.cssText = 'position:fixed;top:50px;left:50px;background:#fff;border:2px solid #333;padding:20px;z-index:999;';
+            m.innerHTML = '<div class="layui-layer-content">PDF 文档预览</div><a class="layui-layer-close" href="javascript:void(0)" style="position:absolute;top:2px;right:8px;">×</a>';
+            document.body.appendChild(m);
+            m.querySelector('.layui-layer-close').addEventListener('click', (e) => { e.preventDefault(); m.remove(); });
+          });
+        </script>
+      </body></html>`);
     }
 
     const examTableHtml = () => {
@@ -466,7 +539,15 @@ export async function startServer(options = {}) {
       const urlObj = new URL(req.url, 'http://127.0.0.1');
       const pathname = decodeURIComponent(urlObj.pathname);
 
-      if (pathname.startsWith('/mock/heartbeat') || pathname.startsWith('/mock/api/')) {
+      if (pathname === '/mock-bing/search') {
+        const qtext = urlObj.searchParams.get('q') || '';
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(`<html><body><ol>
+          <li class="b_algo"><h2><a href="#">某通识课资料页</a></h2><div class="b_caption"><p>这道题的正确答案：${qtext.includes('媒介素养冷门测试题') ? '跨学科媒介素养核心能力' : '跨学科视野与综合素养'}。补充说明文字。</p></div></li>
+          <li class="b_algo"><h2><a href="#">第二资料页</a></h2><div class="b_caption"><p>相关背景知识介绍，通识教育注重跨学科素养培养。</p></div></li>
+        </ol></body></html>`);
+      }
+      if (pathname.startsWith('/mock/heartbeat') || pathname.startsWith('/mock/api/') || pathname === '/mock-custom/tiku') {
         return await handleMockApi(req, res, urlObj, readBody(req));
       }
       if (pathname.startsWith('/mock-cx/')) {
@@ -589,6 +670,7 @@ function createMockState() {
     J2: { type: 'video', duration: 20, playTime: 0, heartbeats: 0, passed: false },
     W1: { type: 'quiz', submitted: false, saved: false, answers: [] },
     J101: { type: 'video', duration: 20, playTime: 0, heartbeats: 0, passed: false },
+    D104: { type: 'document', passed: false },
     W102: { type: 'quiz', submitted: false },
     W103: { type: 'quiz', submitted: false },
     exams: { E1: { submitted: false } }

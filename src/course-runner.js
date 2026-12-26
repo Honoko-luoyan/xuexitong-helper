@@ -186,7 +186,8 @@ export class CourseExamRunner {
   }
 
   async executeCourse(courseKey, { chapterIds, onlyUnfinished, mySession }) {
-    const detail = await this.crawler.fetchCourseDetail(courseKey, { includeJobs: true, force: false });
+    this.emitLog('正在从服务器获取本课程最新的章节与任务点状态（不使用旧缓存）...');
+    const detail = await this.crawler.fetchCourseDetail(courseKey, { includeJobs: true, force: true });
     const course = detail.course;
     this.updateProgress({ mode: 'course', phase: 'precheck', courseTitle: course.title, percent: 0, doneItems: 0, detailText: '正在准备课程信息与题库预检' });
 
@@ -232,6 +233,10 @@ export class CourseExamRunner {
       let progressed = false;
       for (const ch of selected) {
         if (this.tc.sessionId !== mySession || !this.isRunning()) return;
+        if (!this.browser.isRunning()) {
+          this.tc.status = 'paused';
+          throw new Error('便携浏览器意外关闭，课程任务已中止（重新启动浏览器后可从服务器进度续跑）');
+        }
         if (completedIds.has(ch.id)) continue;
         if (ch.locked && round < 3) {
           this.emitLog(`《${ch.title}》当前未开放/锁定，先跳过，待完成后续章节后自动回头补刷（第 ${round}/3 轮）`, 'info');
@@ -300,39 +305,119 @@ export class CourseExamRunner {
   }
 
   async refreshChapterProgress(course, chapter) {
-    const detail = this.crawler.courseDetails[courseKeyOf(course)];
+    const courseKey = courseKeyOf(course);
+    const detail = this.crawler.courseDetails[courseKey];
     const localCh = detail?.chapters.find((c) => c.id === chapter.id) || chapter;
+    let notOpen = false;
     try {
       const res = await this.crawler.fetchChapterJobs(course, chapter.id);
+      notOpen = res.notOpen;
+      // 即使返回空列表也覆盖，避免旧任务点缓存一直残留
+      localCh.jobs = res.jobs;
+      localCh.jobsLoaded = true;
       if (res.notOpen) {
         localCh.locked = true;
         localCh.notOpen = true;
-        return { completed: false, locked: true, doneJobs: 0, jobsTotal: 0 };
-      }
-      if (res.jobs.length) {
-        localCh.jobs = res.jobs;
-        localCh.jobsLoaded = true;
       }
     } catch (err) {
-      this.emitLog(`章节状态回检请求失败：${err.message}`, 'warn');
+      this.emitLog(`章节任务点回检请求失败：${err.message}`, 'warn');
     }
+    if (notOpen) {
+      await this.crawler.refreshProgressFromPage(courseKey);
+      return { completed: false, locked: true, doneJobs: 0, jobsTotal: 0 };
+    }
+
+    // 同步页面官方已做数与小节状态（更新 detail.progress 与课程列表 progress，并实时推给 WebUI）
+    await this.crawler.refreshProgressFromPage(courseKey);
     const jobs = localCh.jobs || [];
     const doneJobs = jobs.filter((j) => j.isPassed).length;
     const jobsTotal = jobs.length || chapter.jobCount || 0;
-    const completed = resNotLocked(localCh) && (jobs.length ? jobs.every((j) => j.isPassed) : true);
+    const completed = !localCh.locked && (localCh.pageCompleted || (jobs.length > 0 && jobs.every((j) => j.isPassed)));
     localCh.completed = completed;
     return { completed, locked: localCh.locked, doneJobs, jobsTotal };
+  }
+
+  async runDocJobsClickOnce(page, course, chapter) {
+    const jobs = (chapter.jobs || []).filter((j) => j.type === 'document' || j.type === 'read');
+    const pending = jobs.filter((j) => !j.isPassed);
+    if (!pending.length) return;
+
+    for (const job of pending) {
+      if (!this.isRunning()) return;
+      this.tc.currentAction = `文档/阅读：${job.title}`;
+      this.updateProgress({ detailText: `正在模拟点击文档《${job.title}》一次并退出...` });
+      this.emitLog(`开始处理${job.typeLabel}《${job.title}》：模拟点击一次后退出`);
+
+      // 1. 在页面所有 frame 中尝试模拟点击一次并退出
+      let clickedInPage = false;
+      for (const frame of page.frames()) {
+        if (!this.isRunning()) return;
+        const r = await frame.evaluate((jid) => window.__cxAgent?.simulateDocJobOnce(jid) || null, job.jobid).catch(() => null);
+        if (r && r.clicked) {
+          clickedInPage = true;
+          break;
+        }
+      }
+      // 额外在文档/阅读器 iframe 内部直接调用原生 finishJob()（Playwright 可跨源执行）
+      for (const frame of page.frames()) {
+        await frame.evaluate(() => window.__cxAgent?.callFinishJob() || false).catch(() => false);
+      }
+      await page.evaluate(() => window.__cxAgent?.closeModal()).catch(() => {});
+
+      // 2. 调用超星官方文档/阅读完成接口兜底，保证服务端记录“已读/已完成”
+      let apiRes = await this.crawler.completeDocumentOrRead(course, chapter, job);
+      if (!apiRes.ok) {
+        this.emitLog(`文档/阅读完成接口首次返回未成功：${apiRes.msg}，1.5 秒后重试一次`, 'warn');
+        await this.sleep(1500);
+        apiRes = await this.crawler.completeDocumentOrRead(course, chapter, job);
+      }
+
+      // 3. 防缓存回检任务点 isPassed（最多查 3 次，间隔 1.5s）
+      let verified = false;
+      for (let check = 0; check < 3 && this.isRunning(); check++) {
+        try {
+          const fresh = await this.crawler.fetchChapterJobs(course, chapter.id);
+          const fj = fresh.jobs.find((j) => j.jobid === job.jobid);
+          chapter.jobs = fresh.jobs;
+          chapter.jobsLoaded = true;
+          if (fj && fj.isPassed) {
+            verified = true;
+            job.isPassed = true;
+            break;
+          }
+
+        } catch {
+          // ignore
+        }
+        await this.sleep(1500);
+      }
+
+      if (verified) {
+        this.emitLog(`文档/阅读《${job.title}》已完成（服务端 isPassed=true）`, 'success');
+      } else {
+        this.emitLog(`文档/阅读《${job.title}》已执行点击与完成请求，但服务端暂未显示通过（接口返回：${apiRes.msg}）`, 'warn');
+      }
+    }
+
+    await this.refreshChapterProgress(course, chapter);
   }
 
   async workChapterPage(page, course, chapter, speedFactor, mySession) {
     const doneFrameKeys = new Set();
     const failedAttempts = new Map();
-    let docDone = false;
+    let docFallbackDone = false;
     let idleChecks = 0;
     let quizzesDone = 0;
     const maxQuizzes = Math.max(1, (chapter.jobs || []).filter((j) => j.type === 'workid').length || 1);
 
+    // 先处理 PDF/文档/阅读任务：模拟点击一次后退出 + 官方完成接口
+    await this.runDocJobsClickOnce(page, course, chapter);
+    if (!this.isRunning() || this.tc.sessionId !== mySession) return { speedFactor };
+
     while (this.isRunning() && this.tc.sessionId === mySession) {
+      if (!this.browser.isRunning()) {
+        throw new Error('便携浏览器意外关闭，当前章节任务中止');
+      }
       // 验证码自动等待（最多 120 秒自动恢复，实现无人值守挂机）
       const inspections = await this.safeInspect(page);
       if (inspections.some((x) => x.info.hasCaptcha)) {
@@ -404,7 +489,7 @@ export class CourseExamRunner {
         continue;
       }
 
-      const quizItem = quizzesDone < maxQuizzes ? inspections.find((x) => x.info.questionCount > 0 && !x.info.isExam && !doneFrameKeys.has('q:' + x.frame.url())) : null;
+      const quizItem = quizzesDone < maxQuizzes ? inspections.find((x) => x.info.questionCount > 0 && !x.info.quizCompleted && !x.info.isExam && !doneFrameKeys.has('q:' + x.frame.url())) : null;
       if (quizItem) {
         idleChecks = 0;
         const key = 'q:' + videoKeyOrFrame(quizItem.frame);
@@ -428,10 +513,13 @@ export class CourseExamRunner {
         continue;
       }
 
-      // 文档/阅读等非视频非测验任务：做一次停留滚动
-      if (!docDone) {
-        docDone = true;
-        await page.evaluate((secs) => window.__cxAgent?.runDocumentTask({ docSeconds: secs }), Math.min(20, loadConfig().docSeconds || 10)).catch(() => {});
+      // 若任务点列表未列出但页面上存在未识别的阅读/PPT/链接元素，兜底调用 finishJob 与模拟点击一次后退出
+      if (!docFallbackDone) {
+        docFallbackDone = true;
+        for (const frame of page.frames()) {
+          await frame.evaluate(() => window.__cxAgent?.callFinishJob() || false).catch(() => false);
+        }
+        await page.evaluate(() => window.__cxAgent?.simulateDocJobOnce('')).catch(() => null);
       }
 
       idleChecks++;
@@ -607,6 +695,10 @@ export class CourseExamRunner {
     this.tc.emitEvent({ kind: 'task', data: this.tc.getPublicState() });
     this.emitLog(message, 'success');
   }
+}
+
+function localUnfinishIsZero(ch) {
+  return ch.pageCompleted === true || ch.unFinishCount === 0;
 }
 
 function matchJobByUrl(jobs, frameUrl) {

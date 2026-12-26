@@ -5,7 +5,7 @@ const TYPE_NAMES = {
   fill: '填空题（answers 按空格顺序给出每个空的答案文本）'
 };
 
-export async function queryDeepSeek(question, config, log = () => {}) {
+export async function queryDeepSeek(question, config, log = () => {}, webContext = []) {
   if (!config.deepseekApiKey) {
     return { ok: false, error: '未配置 DeepSeek API Key，请在 WebUI 中填写' };
   }
@@ -14,10 +14,14 @@ export async function queryDeepSeek(question, config, log = () => {}) {
 
   const optionsText = (question.options || []).map((opt, idx) => `${String.fromCharCode(65 + idx)}. ${opt}`).join('\n');
   const contextLine = question.context ? `所属课程/章节：${question.context}\n` : '';
+  const refLines = Array.isArray(webContext) && webContext.length
+    ? [`参考网页检索资料（公开搜索结果摘要，可能含噪音或过时信息，请结合专业判断甄别）：\n${webContext.slice(0, 5).map((s, i) => `资料${i + 1}：${String(s).slice(0, 360)}`).join('\n')}`]
+    : [];
   const userPrompt = [
     `${contextLine}题型：${TYPE_NAMES[question.type] || TYPE_NAMES.single}`,
     `题干：${question.stem}`,
     optionsText ? `选项（字母对应当前顺序）：\n${optionsText}` : '',
+    ...refLines,
     '请严格输出 JSON，格式：{"answers": ["..."]}，不要输出任何解释。'
   ].filter(Boolean).join('\n');
 
