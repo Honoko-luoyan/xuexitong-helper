@@ -271,8 +271,14 @@ export async function queryCustomApi(apiCfg, question) {
     body: method.toUpperCase() === 'GET' ? undefined : bodyStr
   }, 8000);
 
+  if (res && typeof res === 'object' && res.code !== undefined && ![0, 1, 200].includes(Number(res.code))) {
+    throw new Error(String(res.message || res.msg || `接口错误码 ${res.code}`));
+  }
   const extracted = extractAnswerFromPayload(res, apiCfg.answerPath || '');
-  if (!extracted) throw new Error('自定义接口返回中未解析到答案字段');
+  if (!extracted) {
+    const hint = res && typeof res === 'object' ? (res.message || res.msg || JSON.stringify(res).slice(0, 60)) : String(res).slice(0, 60);
+    throw new Error(`自定义接口返回中未解析到答案字段：${hint}`);
+  }
   return extracted;
 }
 
@@ -343,12 +349,12 @@ function normalizeExtracted(v) {
   return null;
 }
 
-export async function queryProviderById(id, question, token = '') {
+export async function queryProviderById(id, question, token = '', endpointOverride = '') {
   switch (id) {
     case 'icodef':
-      return queryIcodefNode('https://cx.icodef.com/wyn-nb?v=4', question, token);
+      return queryIcodefNode(endpointOverride || 'https://cx.icodef.com/wyn-nb?v=4', question, token);
     case 'icodef_go':
-      return queryIcodefNode('https://q.icodef.com/wyn-nb?v=4', question, token);
+      return queryIcodefNode(endpointOverride || 'https://q.icodef.com/wyn-nb?v=4', question, token);
     case 'bing_web':
       return queryBingWebAnswer(question);
     case 'buguake': {
@@ -437,7 +443,7 @@ export async function queryProviderById(id, question, token = '') {
     case 'yanxi': {
       if (!token) throw new Error('未配置言溪 token');
       const qText = cleanStemForQuery(question.stem);
-      const res = await fetchJson('https://tk.enncy.cn/query', {
+      const res = await fetchJson(endpointOverride || 'https://tk.enncy.cn/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token, title: question.options?.length ? `${qText}\n${cleanOptions(question.options).join('\n')}` : qText })

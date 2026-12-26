@@ -8,7 +8,8 @@ import { PROJECT_ROOT, DATA_DIR, todayLogFile, loadConfig, updateConfig, getPubl
 import { BrowserManager } from './browser.js';
 import { TaskController } from './bridge.js';
 import {
-  getTikuStats, importTikuText, clearLocalCache, probePublicProviders, flushCache, getProviderStatuses, setProviderStatusListener
+  getTikuStats, importTikuText, clearLocalCache, probePublicProviders, flushCache, getProviderStatuses, setProviderStatusListener,
+  testSingleProvider, testAllProviders, isTestAllRunning, researchOnlineQuestions, setTestEventHook
 } from './tiku.js';
 import { testDeepSeekConnection } from './deepseek.js';
 import { PROVIDERS } from './providers.js';
@@ -73,6 +74,7 @@ export async function startServer(options = {}) {
   taskController.attachCourseServices(crawler, courseRunner);
 
   setProviderStatusListener((st) => emitEvent({ kind: 'providerStatus', data: st }));
+  setTestEventHook((obj) => emitEvent(obj));
 
   const mockState = createMockState();
 
@@ -290,6 +292,77 @@ export async function startServer(options = {}) {
             exams: Array.isArray(body.exams) ? body.exams : null
           });
           return json(res, 200, { ...r });
+        }
+
+        if (p === '/api/providers/test') {
+          const providerId = String(body.providerId || '');
+          const opts = {};
+          if (body.token !== undefined && String(body.token).trim()) opts.token = String(body.token).trim();
+          if (body.customApi) opts.customApi = body.customApi;
+          if (options.allowTestEndpointOverride && body.endpointOverride) opts.endpointOverride = String(body.endpointOverride);
+          const result = await testSingleProvider(providerId, opts);
+          return json(res, 200, { ok: true, result });
+        }
+
+        if (p === '/api/providers/test-all') {
+          if (isTestAllRunning()) {
+            return json(res, 409, { ok: false, error: '全部题库检测正在运行中，请稍候' });
+          }
+          const ids = Array.isArray(body.providerIds) && body.providerIds.length ? body.providerIds.map(String) : undefined;
+          if (body.wait === true) {
+            const data = await testAllProviders({
+              providerIds: ids,
+              tokenOverrides: body.tokenOverrides,
+              endpointMap: options.allowTestEndpointOverride ? body.endpointMap : undefined
+            });
+            return json(res, 200, { ok: true, ...data });
+          }
+          testAllProviders({ providerIds: ids }).catch((err) => emitLog(`全部题库检测异常：${err.message}`, 'error'));
+          return json(res, 200, { ok: true, started: true });
+        }
+
+        if (p === '/api/tiku/research') {
+          let questions = [];
+          const stemInput = String(body.stem || '').trim();
+          if (stemInput) {
+            let opts = [];
+            if (Array.isArray(body.options)) opts = body.options.map(String).filter(Boolean);
+            else if (typeof body.options === 'string' && body.options.trim()) {
+              opts = body.options.split(/[#\n]/).map((s) => s.trim()).filter(Boolean);
+            }
+            const t = String(body.type || 'single');
+            questions = [{ stem: stemInput, type: t === 'auto' ? 'single' : t, options: opts }];
+          } else {
+            // 从便携浏览器当前学习通/测验标签页抓取题目
+            try {
+              const page = await courseRunner.getCourseTab();
+              const seen = new Set();
+              for (const frame of page.frames()) {
+                const list = await frame.evaluate(() => window.__cxAgent?.getQuestionSamples(12) || []).catch(() => []);
+                for (const q of list) {
+                  const k = q.stem.slice(0, 40);
+                  if (seen.has(k)) continue;
+                  seen.add(k);
+                  questions.push(q);
+                  if (questions.length >= 10) break;
+                }
+                if (questions.length >= 10) break;
+              }
+            } catch (err) {
+              emitLog(`抓取当前页题目异常：${err.message}`, 'warn');
+            }
+            if (!questions.length) {
+              return json(res, 400, { ok: false, error: '当前学习通标签页未识别到题目。请在输入框输入题干，或先在旁边的学习通标签页打开章节测验/作业页面。' });
+            }
+          }
+          const endpointMap = options.allowTestEndpointOverride && body.endpointMap && typeof body.endpointMap === 'object' ? body.endpointMap : undefined;
+          if (body.wait === true) {
+            const items = await researchOnlineQuestions(questions, { endpointMap });
+            return json(res, 200, { ok: true, items });
+          }
+          emitLog(`主页触发“重新在题库搜索”：共 ${questions.length} 道题，在线查询免费题库与已配置 Token 题库...`);
+          researchOnlineQuestions(questions, { endpointMap }).catch((err) => emitLog(`在线重搜异常：${err.message}`, 'error'));
+          return json(res, 200, { ok: true, started: true, count: questions.length });
         }
 
         if (p === '/api/tiku/probe') {
@@ -539,6 +612,30 @@ export async function startServer(options = {}) {
       const urlObj = new URL(req.url, 'http://127.0.0.1');
       const pathname = decodeURIComponent(urlObj.pathname);
 
+      if (pathname === '/mock-icodef-form') {
+        return readBody(req).then((b) => {
+          const usp = new URLSearchParams(b.text || '');
+          const question = usp.get('question') || '';
+          const ansParam = urlObj.searchParams.get('ans');
+          const code = Number(urlObj.searchParams.get('code') || 1);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({
+            code,
+            data: code === 1 ? (ansParam !== null ? ansParam : '北京') : '未搜索到答案',
+            msg: code === 1 ? '' : '未搜索到答案', question
+          }));
+        });
+      }
+      if (pathname === '/mock-yanxi-json') {
+        return readBody(req).then(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          if (urlObj.searchParams.get('auth') === '1') {
+            return res.end(JSON.stringify({ code: 0, data: null, msg: '凭证为空或者Token无效，请检查' }));
+          }
+          const ans = urlObj.searchParams.get('ans');
+          return res.end(JSON.stringify({ code: 1, data: { answer: ans !== null ? ans : '北京' } }));
+        });
+      }
       if (pathname === '/mock-bing/search') {
         const qtext = urlObj.searchParams.get('q') || '';
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });

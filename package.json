@@ -1,15 +1,16 @@
 {
   "name": "xuexitong-helper",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "type": "module",
-  "description": "学习通辅助工具 xuexitong-helper V1.0.2（便携 Chrome for Testing + 本地 WebUI）",
+  "description": "学习通辅助工具 xuexitong-helper V1.0.3（便携 Chrome for Testing + 本地 WebUI）",
   "scripts": {
     "start": "node src/launcher.js",
     "verify": "node test/verify.mjs",
     "verify:launcher": "node test/verify-launcher.mjs",
     "verify:v101": "node test/verify-v1.0.1.mjs",
-    "verify:v102": "node test/verify-v102.mjs"
+    "verify:v102": "node test/verify-v102.mjs",
+    "verify:v103": "node test/verify-v103.mjs"
   },
   "dependencies": {
     "cheerio": "^1.0.0",

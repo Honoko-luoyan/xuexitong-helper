@@ -736,3 +736,326 @@ function parseCsvLine(line) {
   out.push(cur);
   return out;
 }
+
+// ================= 题库自检（单个 / 全部）与在线重搜判断 =================
+
+let testEventHook = null;
+export function setTestEventHook(fn) {
+  testEventHook = fn;
+}
+function emitTestEvent(obj) {
+  if (testEventHook) {
+    try { testEventHook(obj); } catch { /* ignore */ }
+  }
+}
+
+function classifyTestError(err) {
+  const msg = String(err?.message || err || '未知错误');
+  if (err?.name === 'AbortError' || /超时|timeout/i.test(msg)) {
+    return { status: 'timeout', label: '接口超时', ok: false };
+  }
+  if (/凭证为空|凭证.*(错误|失效)|token.*(无效|错误|失效)|无效.*token|未授权|鉴权|认证失败|密钥.*错误|HTTP 401/i.test(msg)) {
+    return { status: 'auth_error', label: 'Token 无效 / 未授权', ok: false };
+  }
+  if (isRateLimitError(msg)) {
+    return { status: 'ratelimit', label: '触发限流/流控', ok: false };
+  }
+  if (isMissError(msg)) {
+    return { status: 'miss', label: '接口正常（测试题未收录）', ok: true };
+  }
+  return { status: 'error', label: msg.startsWith('HTTP ') ? `接口异常（${msg}）` : '接口异常', ok: false };
+}
+
+const TEST_QUESTIONS = [
+  { stem: '中国的首都是哪里？', type: 'single', options: ['北京', '上海', '广州', '深圳'] },
+  { stem: '马克思主义哲学的直接理论来源是什么？', type: 'single', options: ['德国古典哲学', '英国古典经济学', '法国空想社会主义'] }
+];
+
+export async function testSingleProvider(providerId, opts = {}) {
+  const cfg = loadConfig();
+  let meta = PROVIDER_MAP.get(providerId);
+  let customCfg = null;
+  if (!meta && providerId.startsWith('custom_')) {
+    const cid = providerId.replace('custom_', '');
+    customCfg = opts.customApi ? { ...opts.customApi, id: cid } : (cfg.customApis || []).find((c) => c.id === cid);
+    meta = { id: providerId, name: customCfg?.name || `自定义接口(${cid})`, kind: 'custom' };
+  }
+  if (!meta) throw new Error(`未知题库供应商：${providerId}`);
+
+  // 判断 token 来源：本次新输入 / 已保存 / 无
+  const isOptionalTokKind = providerId === 'icodef' || providerId === 'icodef_go';
+  const isTokenRequired = meta.kind === 'token';
+  let tokenVal = '';
+  let usedToken = '无需 Token';
+  if (isTokenRequired || isOptionalTokKind) {
+    const savedTok = (cfg.providerTokens && cfg.providerTokens[providerId]) || (isOptionalTokKind ? cfg.providerTokens.icodef || '' : '');
+    if (Object.prototype.hasOwnProperty.call(opts, 'token') && String(opts.token ?? '').trim()) {
+      tokenVal = String(opts.token).trim();
+      usedToken = '本次输入（未保存）';
+    } else if (savedTok) {
+      tokenVal = savedTok;
+      usedToken = '已保存 Token';
+    }
+    if (isTokenRequired && !tokenVal) {
+      const result = {
+        providerId, name: meta.name, kind: meta.kind, ok: false, status: 'no_token',
+        label: '未配置 Token', detail: '该题库需要 Token，请填入 Token 后点单独检测，或点上方链接去官网获取',
+        latencyMs: 0, answerPreview: '', testStem: '', usedToken: '无'
+      };
+      if (providerHealth[providerId]) providerHealth[providerId].lastTest = result;
+      if (customHealth[providerId]) customHealth[providerId].lastTest = result;
+      emitTestEvent({ kind: 'providerTestResult', data: result });
+      return result;
+    }
+  }
+  if (customCfg) {
+    if (Object.prototype.hasOwnProperty.call(opts, 'token') && String(opts.token ?? '').trim()) {
+      customCfg = { ...customCfg, token: String(opts.token).trim() };
+      usedToken = '本次输入（未保存）';
+    } else if (customCfg.token) {
+      usedToken = '已配置 Token';
+    }
+    if (customCfg.enabled === false && !opts.customApi) {
+      // 手动点单个检测时即使被停用也照样允许测一下
+    }
+  }
+
+  emitTestEvent({ kind: 'providerTestStart', data: { providerId, name: meta.name, kind: meta.kind } });
+  emitStatus(providerId, { lastStatus: 'querying', lastDetail: '自检中（请求测试题）...', lastQuestionShort: '题库自检' });
+
+  let lastError = null;
+  let rawHit = null;
+  let resolvedHit = null;
+  let latencyMs = 0;
+  const startAll = Date.now();
+
+  for (const tq of TEST_QUESTIONS) {
+    const s = Date.now();
+    try {
+      if (meta.kind === 'custom') {
+        rawHit = await queryCustomApi(customCfg, tq);
+      } else {
+        rawHit = await queryProviderById(providerId, tq, tokenVal, opts.endpointOverride || '');
+      }
+      latencyMs = Date.now() - s;
+      resolvedHit = resolveToOptions(rawHit, tq, providerId.startsWith('custom_') ? 'custom' : providerId);
+      if (resolvedHit && (resolvedHit.letters.length || resolvedHit.texts.length)) break;
+      rawHit = null;
+      resolvedHit = null;
+      lastError = new Error('未搜索到答案');
+    } catch (err) {
+      latencyMs = Date.now() - s;
+      lastError = err;
+      // 若属于鉴权错误/限流/超时/HTTP 错误（非未命中）则不再换第二道题重试
+      const c = classifyTestError(err);
+      if (c.status !== 'miss') break;
+    }
+  }
+
+  let result;
+  if (resolvedHit) {
+    const answerPreview = resolvedHit.texts.join(' / ') || resolvedHit.letters.join('');
+    result = {
+      providerId, name: meta.name, kind: meta.kind, ok: true, status: 'ok', label: '正常（测试题已搜到）',
+      detail: `自检通过，耗时 ${latencyMs}ms`, latencyMs,
+      answerPreview: answerPreview.slice(0, 50), testStem: TEST_QUESTIONS[0].stem.slice(0, 14) + '…',
+      usedToken
+    };
+  } else {
+    const cls = lastError ? classifyTestError(lastError) : { status: 'miss', label: '接口正常（测试题未收录）', ok: true };
+    result = {
+      providerId, name: meta.name, kind: meta.kind, ok: cls.ok, status: cls.status, label: cls.label,
+      detail: lastError ? String(lastError.message || '').slice(0, 80) : '测试题未收录',
+      latencyMs: latencyMs || (Date.now() - startAll),
+      answerPreview: '', testStem: '', usedToken
+    };
+  }
+
+  // 同步保存到健康状态供页面刷新后读取
+  const store = customHealth[providerId] || providerHealth[providerId];
+  if (store) store.lastTest = result;
+  if (providerHealth[providerId]) {
+    const ph = providerHealth[providerId];
+    ph.lastStatus = result.status === 'ok' ? 'hit' : (result.status === 'miss' ? 'miss' : result.status === 'ratelimit' ? 'ratelimit' : result.status === 'no_token' ? 'no-token' : 'error');
+    ph.lastDetail = `自检：${result.label}${result.answerPreview ? '（' + result.answerPreview.slice(0, 15) + '）' : ''}`;
+    ph.lastLatencyMs = result.latencyMs;
+  }
+  emitTestEvent({ kind: 'providerTestResult', data: result });
+  return result;
+}
+
+let testAllRunning = false;
+
+export function isTestAllRunning() {
+  return testAllRunning;
+}
+
+export async function testAllProviders(opts = {}) {
+  if (testAllRunning) throw new Error('全部题库检测正在运行中，请稍候再点');
+  testAllRunning = true;
+  try {
+    const cfg = loadConfig();
+    let ids;
+    if (Array.isArray(opts.providerIds) && opts.providerIds.length) {
+      ids = [...new Set(opts.providerIds)];
+    } else {
+      // 默认：所有免费题库 + 所有 Token 题库（未配 token 的会立即显示“未配置 Token”）+ 所有自定义接口
+      ids = [
+        ...FREE_PROVIDER_IDS,
+        ...TOKEN_PROVIDER_IDS,
+        ...(cfg.customApis || []).map((c) => `custom_${c.id}`)
+      ];
+    }
+    emitTestEvent({ kind: 'providerTestAllStart', data: { total: ids.length } });
+    const results = [];
+    const queue = [...ids];
+    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+      while (queue.length) {
+        const id = queue.shift();
+        try {
+          const subOpts = {};
+          if (opts.tokenOverrides?.[id] !== undefined) subOpts.token = opts.tokenOverrides[id];
+          if (opts.endpointMap && opts.endpointMap[id]) subOpts.endpointOverride = opts.endpointMap[id];
+          const r = await testSingleProvider(id, subOpts);
+          results.push(r);
+        } catch (err) {
+          results.push({ providerId: id, name: id, ok: false, status: 'error', label: '检测异常', detail: err.message, latencyMs: 0 });
+        }
+      }
+    });
+    await Promise.all(workers);
+
+    const summary = {
+      total: results.length,
+      okCount: results.filter((r) => r.status === 'ok').length,
+      missOnlyCount: results.filter((r) => r.status === 'miss').length,
+      failCount: results.filter((r) => !['ok', 'miss', 'no_token'].includes(r.status)).length,
+      noTokenCount: results.filter((r) => r.status === 'no_token').length
+    };
+    emitTestEvent({ kind: 'providerTestAllDone', data: { summary, results } });
+    return { summary, results };
+  } finally {
+    testAllRunning = false;
+  }
+}
+
+export async function researchOnlineQuestion(question, opts = {}) {
+  const cfg = loadConfig();
+  const freeIds = FREE_PROVIDER_IDS.filter((id) => cfg.providerEnabled[id] !== false);
+  const tokenIds = TOKEN_PROVIDER_IDS.filter((id) => cfg.providerEnabled[id] !== false && Boolean(cfg.providerTokens[id]));
+  const ids = [...freeIds, ...tokenIds];
+  const endpointMap = opts.endpointMap || {};
+  const qShort = cleanStemForQuery(question.stem).slice(0, 24);
+
+  const results = new Array(ids.length);
+  const queue = ids.map((id, idx) => ({ id, idx }));
+  const workers = Array.from({ length: Math.min(4, Math.max(1, queue.length)) }, async () => {
+    while (queue.length) {
+      const { id, idx } = queue.shift();
+      const meta = PROVIDER_MAP.get(id);
+      const token = meta.kind === 'token' ? cfg.providerTokens[id] : (cfg.providerTokens[id] || '');
+      emitStatus(id, { lastStatus: 'querying', lastDetail: '主页在线重搜中...', lastQuestionShort: qShort });
+      const variants = queryVariants(question.stem, question.options).slice(0, 2);
+      let entry = null;
+      const tAll = Date.now();
+      for (let vi = 0; vi < variants.length; vi++) {
+        const start = Date.now();
+        try {
+          const raw = await queryProviderById(id, { ...question, stem: variants[vi] }, token, endpointMap[id] || '');
+          const latency = Date.now() - start;
+          const resolved = resolveToOptions(raw, question, id);
+          if (resolved && (resolved.letters.length || resolved.texts.length)) {
+            entry = {
+              providerId: id, name: meta.name, kind: meta.kind, status: 'hit',
+              letters: resolved.letters || [], texts: resolved.texts || [],
+              rawPreview: String(Array.isArray(raw) ? raw.join('#') : raw).slice(0, 60),
+              latencyMs: Date.now() - tAll, detail: `命中（${latency}ms）`
+            };
+            emitStatus(id, { lastStatus: 'hit', lastDetail: `主页重搜命中：${(resolved.texts.join('/') || resolved.letters.join('')).slice(0, 25)}`, lastLatencyMs: entry.latencyMs, ok: true });
+            break;
+          }
+          entry = { providerId: id, name: meta.name, kind: meta.kind, status: 'miss', letters: [], texts: [], rawPreview: String(raw || '').slice(0, 40), latencyMs: Date.now() - tAll, detail: '答案无法映射选项' };
+        } catch (err) {
+          const msg = err.name === 'AbortError' ? '超时' : String(err.message || err);
+          if (isRateLimitError(msg)) {
+            entry = { providerId: id, name: meta.name, kind: meta.kind, status: 'ratelimit', letters: [], texts: [], rawPreview: '', latencyMs: Date.now() - tAll, detail: `限流：${msg.slice(0, 30)}` };
+            emitStatus(id, { lastStatus: 'ratelimit', lastDetail: `限流：${msg.slice(0, 30)}`, lastLatencyMs: Date.now() - tAll });
+            break;
+          }
+          if (isMissError(msg)) {
+            entry = { providerId: id, name: meta.name, kind: meta.kind, status: 'miss', letters: [], texts: [], rawPreview: '', latencyMs: Date.now() - tAll, detail: '未收录该题' };
+          } else {
+            entry = { providerId: id, name: meta.name, kind: meta.kind, status: 'error', letters: [], texts: [], rawPreview: '', latencyMs: Date.now() - tAll, detail: msg.slice(0, 40) };
+            // 超时或 HTTP 错误停止变体重试
+            break;
+          }
+        }
+      }
+      if (entry.status === 'miss') emitStatus(id, { lastStatus: 'miss', lastDetail: '主页重搜：未收录该题', lastLatencyMs: entry.latencyMs, ok: true });
+      results[idx] = entry;
+    }
+  });
+  await Promise.all(workers);
+
+  // 投票与一致性判断
+  const hits = results.filter((r) => r.status === 'hit');
+  const groupsMap = new Map();
+  for (const r of hits) {
+    const sig = r.letters.length ? 'L:' + [...r.letters].sort().join(',') : 'T:' + r.texts.map((t) => normalizeText(t)).sort().join('#');
+    if (!groupsMap.has(sig)) {
+      groupsMap.set(sig, { signature: sig, letters: r.letters, texts: r.texts, count: 0, supporters: [] });
+    }
+    const g = groupsMap.get(sig);
+    g.count++;
+    g.supporters.push(`${r.name}(${r.kind === 'token' ? 'Token' : '免费'})`);
+  }
+  const groups = [...groupsMap.values()].sort((a, b) => b.count - a.count);
+  let consensus = 'none';
+  if (groups.length === 1) consensus = 'unanimous';
+  else if (groups.length > 1) consensus = groups[0].count > groups[1].count ? 'majority' : 'disputed';
+
+  const consensusLabels = {
+    unanimous: '一致通过（所有命中题库答案相同）',
+    majority: `多数一致（最高票 ${groups[0]?.count || 0} 票，采用建议答案）`,
+    disputed: '答案分歧（各题库意见不一，请人工核对）',
+    none: '免费与已配置 Token 题库均未命中（可考虑开启 AI 兜底或手动作答）'
+  };
+  const best = groups.length ? { letters: groups[0].letters, texts: groups[0].texts, votes: groups[0].count, totalHits: hits.length, supporters: groups[0].supporters } : null;
+
+  return {
+    question: { stem: question.stem, type: question.type, options: question.options || [] },
+    found: hits.length > 0,
+    consensus,
+    consensusLabel: consensusLabels[consensus],
+    best,
+    groups,
+    results: results.sort((a, b) => (a.status === 'hit' ? 0 : 1) - (b.status === 'hit' ? 0 : 1)),
+    stats: {
+      freeCount: freeIds.length,
+      tokenCount: tokenIds.length,
+      queried: ids.length,
+      hitCount: hits.length
+    }
+  };
+}
+
+export async function researchOnlineQuestions(questions, opts = {}) {
+  const out = [];
+  const total = questions.length;
+  emitTestEvent({ kind: 'researchBatchStart', data: { total } });
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    emitTestEvent({ kind: 'researchItemStart', data: { index: i, total, stem: q.stem } });
+    try {
+      const r = await researchOnlineQuestion(q, opts);
+      out.push(r);
+      emitTestEvent({ kind: 'researchItemResult', data: { index: i, total, result: r } });
+    } catch (err) {
+      const r = { question: q, found: false, consensus: 'none', consensusLabel: '搜索异常：' + err.message, best: null, groups: [], results: [], stats: {} };
+      out.push(r);
+      emitTestEvent({ kind: 'researchItemResult', data: { index: i, total, result: r } });
+    }
+  }
+  emitTestEvent({ kind: 'researchDone', data: { count: out.length } });
+  return out;
+}

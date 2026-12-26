@@ -150,6 +150,7 @@
         <td data-pstatus="${p.id}"></td>
         <td data-pdetail="${p.id}" class="small"></td>
         <td data-platency="${p.id}" class="small">-</td>
+        <td><button class="btn btn-sm" data-test-provider="${p.id}">检测</button><div class="mt6 small" data-ptest="${p.id}">未自检</div></td>
       </tr>`;
     }).join('');
 
@@ -161,6 +162,7 @@
         <td><input type="password" class="tok-input" data-token-input="${p.id}" placeholder="粘贴 Token" autocomplete="off" /></td>
         <td data-pstatus="${p.id}"></td>
         <td data-pdetail="${p.id}" class="small"></td>
+        <td><button class="btn btn-sm" data-test-provider="${p.id}">检测</button><div class="mt6 small" data-ptest="${p.id}">未自检</div></td>
       </tr>`).join('');
 
     updateProviderStatusCells();
@@ -181,8 +183,8 @@
         <td><b>${escapeHtml(c.name)}</b><div class="muted small">${escapeHtml(c.method)} · ${escapeHtml(c.style)}</div></td>
         <td class="small break">${escapeHtml(c.url)}</td>
         <td class="small">${c.tokenSet ? '已配置 ' + escapeHtml(c.tokenMasked || '') : '无 Token'}</td>
-        <td><div data-capi-status="${escapeHtml(c.id)}">${providerStatusBadge(st, { kind: 'custom' })}</div><div class="muted small">${escapeHtml(st.lastDetail || st.detail || '')}</div></td>
-        <td><button class="btn btn-sm btn-danger-outline" data-capi-del="${escapeHtml(c.id)}">删除</button></td>
+        <td><div data-capi-status="${escapeHtml(c.id)}">${providerStatusBadge(st, { kind: 'custom' })}</div><div class="muted small">${escapeHtml(st.lastDetail || st.detail || '')}</div><div class="mt6 small" data-capi-ptest="${escapeHtml(c.id)}"></div></td>
+        <td><button class="btn btn-sm btn-primary" data-capi-test="${escapeHtml(c.id)}">检测</button> <button class="btn btn-sm btn-danger-outline" data-capi-del="${escapeHtml(c.id)}">删除</button></td>
       </tr>`;
     }).join('');
 
@@ -481,6 +483,44 @@
         } else if (msg.kind === 'providerStatusBatch') {
           providerStatuses = { ...providerStatuses, ...msg.data };
           updateProviderStatusCells();
+        } else if (msg.kind === 'providerTestStart') {
+          setTestCellLoading(msg.data.providerId);
+        } else if (msg.kind === 'providerTestResult') {
+          renderProviderTestResult(msg.data);
+        } else if (msg.kind === 'providerTestAllStart') {
+          const btn = $('btnTestAllProviders');
+          btn.disabled = true;
+          btn.textContent = '全部检测中...';
+          $('testAllSummary').textContent = `正在并发限速检测 ${msg.data.total} 个题库供应商（请稍候，结果逐行刷新）...`;
+          document.querySelectorAll('[data-ptest]').forEach((el) => { el.textContent = '待检测 / 检测中...'; });
+        } else if (msg.kind === 'providerTestAllDone') {
+          const btn = $('btnTestAllProviders');
+          btn.disabled = false;
+          btn.textContent = '全部检测题库';
+          const s = msg.data.summary;
+          $('testAllSummary').textContent = `全部检测完成（共 ${s.total} 个）：✅正常可搜 ${s.okCount} 个 ｜ 接口正常但测试题未中 ${s.missOnlyCount} 个 ｜ 未配置 Token ${s.noTokenCount} 个 ｜ 异常/限流/超时 ${s.failCount} 个`;
+        } else if (msg.kind === 'researchBatchStart') {
+          $('researchTbody').innerHTML = '';
+          $('researchStatusText').textContent = `准备在线搜索 ${msg.data.total} 道题（免费 + 已配置 Token 题库）...`;
+        } else if (msg.kind === 'researchItemStart') {
+          $('researchStatusText').textContent = `正在搜索第 ${msg.data.index + 1}/${msg.data.total} 题：${msg.data.stem.slice(0, 36)}...`;
+          const tr = document.createElement('tr');
+          tr.innerHTML = `<td>${escapeHtml(msg.data.stem.slice(0, 40))}</td><td colspan="4" class="muted">正在向各题库查询...</td>`;
+          researchRowEls[msg.data.index] = tr;
+          $('researchTbody').appendChild(tr);
+        } else if (msg.kind === 'researchItemResult') {
+          const newTr = buildResearchRow(msg.data.result);
+          if (researchRowEls[msg.data.index]) {
+            researchRowEls[msg.data.index].replaceWith(newTr);
+            researchRowEls[msg.data.index] = newTr;
+          } else {
+            $('researchTbody').appendChild(newTr);
+          }
+        } else if (msg.kind === 'researchDone') {
+          const btn = $('btnResearchTiku');
+          btn.disabled = false;
+          btn.textContent = '重新在题库搜索';
+          $('researchStatusText').textContent = `在线搜索完成，共 ${msg.data.count} 道题（仅搜索题库与判断，未调用 AI，未改动页面已填答案）`;
         } else if (msg.kind === 'question') {
           prependQuestion(msg.data);
           refreshTikuOnly();
@@ -694,6 +734,147 @@
     if (!confirm('确定清空本地所有缓存与已导入题库？')) return;
     await api('/api/tiku/clear', 'POST', {});
     refreshTikuOnly();
+  };
+
+  // ---------------- 题库自检与主页在线重搜 ----------------
+  let researchRowEls = {};
+
+  function testStatusBadgeCls(st) {
+    if (st === 'ok') return 'badge-success';
+    if (st === 'miss') return 'badge-info';
+    if (st === 'ratelimit') return 'badge-warn';
+    if (st === 'no_token') return 'badge-muted';
+    return 'badge-danger';
+  }
+
+  function setTestCellLoading(providerId) {
+    const el = document.querySelector(`[data-ptest="${providerId}"]`);
+    if (el) el.innerHTML = '<span class="badge badge-info badge-pulse">自检中...</span>';
+    const cid = providerId.startsWith('custom_') ? providerId.replace('custom_', '') : null;
+    const cEl = cid ? document.querySelector(`[data-capi-ptest="${cid}"]`) : null;
+    if (cEl) cEl.innerHTML = '<span class="badge badge-info badge-pulse">自检中...</span>';
+  }
+
+  function renderProviderTestResult(r) {
+    const html = `<div><span class="badge ${testStatusBadgeCls(r.status)}">${escapeHtml(r.label)}</span></div>
+      <div class="muted small">${r.latencyMs ? r.latencyMs + 'ms · ' : ''}${escapeHtml(r.usedToken || '')}</div>
+      ${r.answerPreview ? `<div class="small" style="color:#4ade80;">样例答案：${escapeHtml(r.answerPreview)}</div>` : ''}
+      ${(!r.ok && r.detail) || r.status === 'miss' ? `<div class="muted small">${escapeHtml(r.detail || '')}</div>` : ''}`;
+    const el = document.querySelector(`[data-ptest="${r.providerId}"]`);
+    if (el) el.innerHTML = html;
+    if (r.providerId.startsWith('custom_')) {
+      const cid = r.providerId.replace('custom_', '');
+      const cEl = document.querySelector(`[data-capi-ptest="${cid}"]`);
+      if (cEl) cEl.innerHTML = html;
+    }
+  }
+
+  document.addEventListener('click', async (ev) => {
+    const tBtn = ev.target.closest('[data-test-provider]');
+    if (tBtn) {
+      const pid = tBtn.dataset.testProvider;
+      const row = tBtn.closest('tr');
+      const tokInp = row ? row.querySelector('.tok-input') : null;
+      const body = { providerId: pid };
+      if (tokInp && tokInp.value.trim()) body.token = tokInp.value.trim();
+      tBtn.disabled = true;
+      tBtn.textContent = '检测中';
+      setTestCellLoading(pid);
+      try {
+        const res = await api('/api/providers/test', 'POST', body);
+        if (res.result) renderProviderTestResult(res.result);
+      } catch (e) {
+        const el = document.querySelector(`[data-ptest="${pid}"]`);
+        if (el) el.innerHTML = `<span class="badge badge-danger">检测失败</span><div class="muted small">${escapeHtml(e.message)}</div>`;
+      } finally {
+        tBtn.disabled = false;
+        tBtn.textContent = '检测';
+      }
+      return;
+    }
+
+    const cBtn = ev.target.closest('[data-capi-test]');
+    if (cBtn) {
+      const cid = cBtn.dataset.capiTest;
+      const pid = `custom_${cid}`;
+      cBtn.disabled = true;
+      cBtn.textContent = '检测中';
+      setTestCellLoading(pid);
+      try {
+        const res = await api('/api/providers/test', 'POST', { providerId: pid });
+        if (res.result) renderProviderTestResult(res.result);
+      } catch (e) {
+        const cEl = document.querySelector(`[data-capi-ptest="${cid}"]`);
+        if (cEl) cEl.textContent = '检测失败：' + e.message;
+      } finally {
+        cBtn.disabled = false;
+        cBtn.textContent = '检测';
+      }
+    }
+  });
+
+  $('btnTestAllProviders').onclick = async () => {
+    try {
+      const r = await api('/api/providers/test-all', 'POST', {});
+      if (r.started) {
+        const btn = $('btnTestAllProviders');
+        btn.disabled = true;
+        btn.textContent = '全部检测中...';
+      }
+    } catch (e) { alert(e.message); }
+  };
+
+  function buildResearchRow(item) {
+    const q = item.question || {};
+    const freeHits = (item.results || []).filter((r) => r.kind === 'free' && r.status === 'hit');
+    const tokHits = (item.results || []).filter((r) => r.kind === 'token' && r.status === 'hit');
+    const others = (item.results || []).filter((r) => r.status !== 'hit');
+
+    const hitTags = (arr) => arr.length
+      ? arr.map((r) => `<span class="job-tag passed" title="返回：${escapeHtml(r.rawPreview || '')}">${escapeHtml(r.name)} → ${escapeHtml((r.texts.join('/') || r.letters.join('')) || r.rawPreview).slice(0, 26)}</span>`).join('')
+      : '<span class="muted small">无命中</span>';
+    const otherTags = others.length
+      ? others.map((r) => {
+        const icon = r.status === 'ratelimit' ? '限流' : r.status === 'miss' ? '未中' : r.status === 'error' ? '异常' : '未测';
+        return `<span class="trace-badge ${r.status === 'miss' ? 'miss' : r.status}" title="${escapeHtml(r.detail || '')}">${escapeHtml(r.name.slice(0, 8))}:${icon}</span>`;
+      }).join('')
+      : '<span class="muted small">-</span>';
+
+    let judgeHtml = '';
+    if (item.consensus === 'none') {
+      judgeHtml = `<span class="badge badge-muted">未找到答案</span><div class="muted small">${escapeHtml(item.consensusLabel)}</div>`;
+    } else {
+      const cls = item.consensus === 'disputed' ? 'badge-warn' : 'badge-success';
+      const ansText = item.best.texts.length ? item.best.texts.join(' / ') : item.best.letters.join('');
+      judgeHtml = `<div><span class="badge ${cls}">${escapeHtml(item.consensusLabel.split('（')[0])}</span></div>
+        <div class="mt6"><b>建议答案：${escapeHtml(ansText.slice(0, 60)) || (item.best.letters || []).join('')}</b></div>
+        <div class="muted small">支持 ${item.best.votes}/${item.best.totalHits} 票（${escapeHtml((item.best.supporters || []).join('、'))}）</div>`;
+    }
+
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${escapeHtml(q.stem)}<div class="muted small">${escapeHtml((q.options || []).map((o, i) => String.fromCharCode(65 + i) + '.' + o).join('  ')).slice(0, 120)}</div></td>
+      <td>${hitTags(freeHits)}</td><td>${hitTags(tokHits)}</td><td>${otherTags}</td><td>${judgeHtml}</td>`;
+    return tr;
+  }
+
+  $('btnResearchTiku').onclick = async () => {
+    const btn = $('btnResearchTiku');
+    btn.disabled = true;
+    btn.textContent = '正在搜索题库...';
+    researchRowEls = {};
+    $('researchStatusText').textContent = '正在发起在线题库搜索（免费 + 已配置 Token 题库）...';
+    try {
+      await api('/api/tiku/research', 'POST', {
+        stem: $('researchStem').value.trim(),
+        type: $('researchType').value,
+        options: $('researchOptions').value.trim()
+      });
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = '重新在题库搜索';
+      $('researchStatusText').textContent = '搜索失败：' + e.message;
+      alert(e.message);
+    }
   };
 
   // ---------------- Init ----------------

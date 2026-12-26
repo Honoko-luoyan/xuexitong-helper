@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>xuexitong-helper V1.0.2 · 学习通辅助控制台</title>
+  <title>xuexitong-helper V1.0.3 · 学习通辅助控制台</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div>
-      <h1>学习通辅助工具 <span class="ver">xuexitong-helper · V1.0.2</span></h1>
+      <h1>学习通辅助工具 <span class="ver">xuexitong-helper · V1.0.3</span></h1>
       <p class="sub">便携 Chrome for Testing 内运行 · 自动识别课程与考试 · 题库供应商实时状态</p>
     </div>
     <div class="top-right">
@@ -85,6 +85,32 @@
         </div>
       </div>
 
+      <!-- 主页在线重搜与判断 -->
+      <div class="card mt16" id="researchCard">
+        <div class="row space-between wrap">
+          <h2>重新在题库搜索与判断（免费题库 + 已配置 Token 题库）</h2>
+          <button class="btn btn-primary" id="btnResearchTiku">重新在题库搜索</button>
+        </div>
+        <p class="hint">点击后跳过本地缓存和 AI，直接在已启用的免费题库和已配置 Token 的题库中重新搜题，对比各家答案给出一致性判断。题干留空时会自动抓取旁边学习通标签页当前打开的测验题（最多 10 道）。</p>
+        <div class="row wrap mt10">
+          <textarea id="researchStem" rows="2" class="grow" style="min-width:300px;flex:1;" placeholder="输入要重搜的题干（留空则自动读取当前学习通标签页的题目）"></textarea>
+          <select id="researchType">
+            <option value="single">单选题</option>
+            <option value="multiple">多选题</option>
+            <option value="judge">判断题</option>
+            <option value="fill">填空题</option>
+          </select>
+          <input type="text" id="researchOptions" style="min-width:240px;" placeholder="选项用 # 分隔（可选，如 北京#上海#广州）" />
+        </div>
+        <div class="muted small mt6" id="researchStatusText">尚未搜索</div>
+        <div class="table-wrap mt10">
+          <table>
+            <thead><tr><th>题干</th><th>免费题库命中情况</th><th>Token 题库命中情况</th><th>未命中 / 异常</th><th>判断结论与建议答案</th></tr></thead>
+            <tbody id="researchTbody"><tr><td colspan="5" class="muted">点击「重新在题库搜索」后在此显示各供应商答案对比</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
       <!-- 课程详情 -->
       <div class="card mt16" id="courseDetailCard">
         <div class="row space-between wrap">
@@ -123,17 +149,19 @@
         <div class="row space-between wrap">
           <h2>题库供应商实时状态（每次查题实时刷新）</h2>
           <div class="row wrap">
+            <button class="btn btn-sm btn-success" id="btnTestAllProviders">全部检测题库</button>
             <button class="btn btn-sm" id="btnProbe">探活免费接口</button>
             <button class="btn btn-sm btn-primary" id="btnSaveProviders">保存全部 Token 与开关</button>
           </div>
         </div>
-        <p class="hint">每次在线搜题时，这里会显示每个供应商的名称和实时状态（查询中 / 命中 / 未命中 / 限流冷却 / 故障冷却 / 已停用）。带官网链接可点击跳转获取 Token。</p>
+        <p class="hint">每次在线搜题时，这里会显示每个供应商的名称和实时状态。<b>自检：</b>点「全部检测题库」测所有题库（Token 题库用已保存 Token）；点每行单独的「检测」只测这一个题库（Token 题库可以先粘贴新 Token 不保存，直接点该行检测试 Token 是否有效）。</p>
+        <div class="muted small mt6" id="testAllSummary"></div>
         <div class="muted small mt6" id="lastQueryInfo">最近查询：-</div>
 
         <h3 class="mt16">免费题库供应商（无需 Token）</h3>
         <div class="table-wrap mt6">
           <table class="provider-table">
-            <thead><tr><th>启用</th><th>供应商名称</th><th>官网 / 说明</th><th>实时状态</th><th>最近一次结果 / 说明</th><th>耗时</th></tr></thead>
+            <thead><tr><th>启用</th><th>供应商名称</th><th>官网 / 说明</th><th>实时状态</th><th>最近一次结果 / 说明</th><th>耗时</th><th>自检操作与结果</th></tr></thead>
             <tbody id="freeProviderTbody"></tbody>
           </table>
         </div>
@@ -141,7 +169,7 @@
         <h3 class="mt16">需要 Token 的题库供应商（附官网获取地址）</h3>
         <div class="table-wrap mt6">
           <table class="provider-table">
-            <thead><tr><th>启用</th><th>供应商名称</th><th>Token 获取网址 / 说明</th><th>Token 配置（留空不改）</th><th>实时状态</th><th>最近一次结果</th></tr></thead>
+            <thead><tr><th>启用</th><th>供应商名称</th><th>Token 获取网址 / 说明</th><th>Token 配置（留空不改）</th><th>实时状态</th><th>最近一次结果</th><th>自检操作与结果</th></tr></thead>
             <tbody id="tokenProviderTbody"></tbody>
           </table>
         </div>

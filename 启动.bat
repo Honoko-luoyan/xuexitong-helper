@@ -29,6 +29,6 @@ if not exist "node_modules\playwright-core" (
     )
 )
 
-echo xuexitong-helper V1.0.2 启动中...
+echo xuexitong-helper V1.0.3 启动中...
 "%NODE_EXE%" "%~dp0src\launcher.js"
 if errorlevel 1 pause
