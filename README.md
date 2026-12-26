@@ -1,6 +1,6 @@
 # xuexitong-helper V1.0.1（学习通刷课刷题辅助工具）
 
-基于 **路线1（页面内脚本执行）+ 便携 Chrome for Testing + 本地 WebUI** 的学习通辅助工具。
+基于 **页面内脚本执行+ 便携 Chrome for Testing + 本地 WebUI** 的学习通辅助工具。
 
 - 项目名：`xuexitong-helper`
 - 版本：`V1.0.1`
