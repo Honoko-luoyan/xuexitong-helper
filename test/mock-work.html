@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>模拟章节测验</title>
+  <style>
+    body { font-family: sans-serif; padding: 16px; }
+    .question-item { border-bottom: 1px solid #ddd; padding: 10px 0; }
+    .stem { font-weight: bold; margin-bottom: 6px; }
+    .option { margin: 3px 0; }
+  </style>
+</head>
+<body>
+  <h3>模拟章节测验（共 5 题：本地导入、本地文字答案、AI 单选、AI 判断、AI 填空）</h3>
+  <div id="banner">未提交</div>
+
+  <div class="question-item" data-qtype="single">
+    <div class="stem">1. 【单选题】中国的首都是哪里？（10分）</div>
+    <div class="options">
+      <div class="option"><label><input type="radio" name="q1" /> A. 上海</label></div>
+      <div class="option"><label><input type="radio" name="q1" /> B. 北京</label></div>
+      <div class="option"><label><input type="radio" name="q1" /> C. 广州</label></div>
+      <div class="option"><label><input type="radio" name="q1" /> D. 深圳</label></div>
+    </div>
+  </div>
+
+  <div class="question-item" data-qtype="multiple">
+    <div class="stem">2. 【多选题】下面哪些是水果？</div>
+    <div class="options">
+      <div class="option"><label><input type="checkbox" name="q2" /> A. 苹果</label></div>
+      <div class="option"><label><input type="checkbox" name="q2" /> B. 白菜</label></div>
+      <div class="option"><label><input type="checkbox" name="q2" /> C. 香蕉</label></div>
+      <div class="option"><label><input type="checkbox" name="q2" /> D. 石头</label></div>
+    </div>
+  </div>
+
+  <div class="question-item" data-qtype="single">
+    <div class="stem">3. 【单选题】模拟未入库单选：水的化学式是什么？</div>
+    <div class="options">
+      <div class="option"><label><input type="radio" name="q3" /> A. CO2</label></div>
+      <div class="option"><label><input type="radio" name="q3" /> B. H2O</label></div>
+      <div class="option"><label><input type="radio" name="q3" /> C. O2</label></div>
+      <div class="option"><label><input type="radio" name="q3" /> D. NaCl</label></div>
+    </div>
+  </div>
+
+  <div class="question-item" data-qtype="judge">
+    <div class="stem">4. 【判断题】模拟未入库判断：地球围绕太阳公转。</div>
+    <div class="options">
+      <div class="option"><label><input type="radio" name="q4" /> A. 正确</label></div>
+      <div class="option"><label><input type="radio" name="q4" /> B. 错误</label></div>
+    </div>
+  </div>
+
+  <div class="question-item" data-qtype="fill">
+    <div class="stem">5. 【填空题】模拟未入库填空：标准大气压下纯水的沸点是____摄氏度。</div>
+    <div class="fill-area"><input type="text" class="blank" placeholder="请输入答案" /></div>
+  </div>
+
+  <div style="margin-top:16px;">
+    <button type="button" id="saveBtn">保存</button>
+    <button type="button" id="submitBtn">提交</button>
+  </div>
+
+  <script>
+    const job = new URLSearchParams(location.search).get('job') || 'W1';
+    document.getElementById('submitBtn').addEventListener('click', () => {
+      const answers = [];
+      document.querySelectorAll('.question-item').forEach((item) => {
+        const checked = [...item.querySelectorAll('input:checked')].map((i) => i.parentElement.innerText.trim());
+        const fill = item.querySelector('input[type="text"]')?.value || '';
+        answers.push(checked.length ? checked.join('#') : fill);
+      });
+      fetch('/mock/api/submit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job, answers })
+      }).then(() => {
+        document.getElementById('banner').textContent = '已提交';
+        window.top.postMessage({ type: 'mockJobDone', job }, '*');
+      });
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>xuexitong-helper V1.0.1 · 学习通辅助控制台</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>学习通辅助工具 <span class="ver">xuexitong-helper · V1.0.1</span></h1>
+      <p class="sub">便携 Chrome for Testing 内运行 · 自动识别课程与考试 · 题库供应商实时状态</p>
+    </div>
+    <div class="top-right">
+      <div class="badges">
+        <span id="connBadge" class="badge badge-muted">连接中</span>
+        <span id="browserBadge" class="badge badge-muted">浏览器未启动</span>
+        <span id="taskBadge" class="badge badge-muted">任务空闲</span>
+        <span id="dsBadge" class="badge badge-info">DeepSeek 未配置</span>
+      </div>
+      <div class="row wrap">
+        <button class="btn btn-sm" data-open-url="https://i.chaoxing.com">学习通课程页</button>
+        <button class="btn btn-sm" data-open-url="https://passport2.chaoxing.com/login?refer=https%3A%2F%2Fi.chaoxing.com">学习通登录页</button>
+        <button class="btn btn-sm" id="btnMockCourse">模拟测试页</button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="tab-courses">课程与考试</button>
+    <button class="tab" data-tab="tab-tiku">题库供应商 <span class="small muted">(免费/Token)</span></button>
+    <button class="tab" data-tab="tab-logs">运行日志与答题明细</button>
+  </nav>
+
+  <main class="container">
+    <!-- ================= Tab 1: 课程与考试 ================= -->
+    <section id="tab-courses" class="tab-panel active">
+      <div class="grid-2">
+        <div class="card">
+          <div class="row space-between wrap">
+            <h2>我的学习通课程</h2>
+            <div class="row wrap">
+              <span id="loginBadge" class="badge badge-muted">未检测到登录</span>
+              <button class="btn btn-sm btn-primary" id="btnRefreshCourses">同步登录 / 刷新课程列表</button>
+            </div>
+          </div>
+          <p class="hint">在旁边的学习通标签页登录成功后，程序会自动检测到并抓取你的课程列表。也可以点上方按钮手动同步。</p>
+          <div class="table-wrap mt10">
+            <table>
+              <thead><tr><th>课程名称</th><th>教师</th><th>任务点进度</th><th>考试数</th><th>操作</th></tr></thead>
+              <tbody id="courseTbody"><tr><td colspan="5" class="muted">登录后自动加载，或点击“刷新课程列表”</td></tr></tbody>
+            </table>
+          </div>
+          <div class="muted small mt6" id="crawlProgressText"></div>
+        </div>
+
+        <div class="card">
+          <h2>一键完成控制（启动后全自动）</h2>
+          <div class="row wrap">
+            <button class="btn btn-success" id="btnRunSelectedChapters">完成所选章节</button>
+            <button class="btn btn-success" id="btnRunAllChapters">完成全部未完成章节</button>
+            <button class="btn btn-primary" id="btnRunSelectedExams">完成所选考试</button>
+            <button class="btn btn-warn" id="btnTaskPause">暂停</button>
+            <button class="btn btn-danger" id="btnTaskStop">停止</button>
+          </div>
+          <div class="form-item mt10">
+            <div class="row space-between"><span>总体进度</span><strong id="progressPercent">0%</strong></div>
+            <div class="progress-bar big"><div id="progressBar"></div></div>
+            <div class="small mt6" id="progressTitle">当前空闲</div>
+            <div class="muted small" id="progressDetail"></div>
+          </div>
+          <div class="form-item">
+            <label>视频虚拟时钟倍率：<strong id="speedLabel">2x</strong> <span class="danger-text" id="speedWarn"></span></label>
+            <input type="range" id="videoSpeedFactor" min="0.5" max="4" step="0.5" value="2" />
+          </div>
+          <label class="check"><input type="checkbox" id="safeVideoMode" checked /> <b>防风控智能视频模式</b>（推荐：低清省流、真人随机微停顿、鼠标微动、未完成自动降速重刷）</label>
+          <label class="check"><input type="checkbox" id="skipCompleted" checked /> 跳过已显示完成的任务点</label>
+          <label class="check"><input type="checkbox" id="courseAutoSubmit" checked /> 章节模式自动提交章节测验（全自动完成任务点需开启；正式考试不受影响）</label>
+          <label class="check"><input type="checkbox" id="examAutoSubmit" /> <span class="danger-text">考试完成后自动交卷（默认关闭；勾选后全自动交卷不可撤回）</span></label>
+          <div class="row wrap mt10">
+            <button class="btn btn-sm" id="btnCurrentPageStart">仅刷当前标签页（手动选页模式）</button>
+            <button class="btn btn-sm" id="btnSubmitWork">提交当前作业</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 课程详情 -->
+      <div class="card mt16" id="courseDetailCard">
+        <div class="row space-between wrap">
+          <h2 id="detailTitle">课程详情（点击上方课程的“查看详情”加载章节/任务点/考试）</h2>
+          <div class="row wrap" id="detailActions" style="display:none;">
+            <button class="btn btn-sm btn-primary" id="btnPrecheckCourse">预检题库内有没有本课程</button>
+            <button class="btn btn-sm" id="btnRefreshDetail">重新爬取章节/任务点</button>
+            <button class="btn btn-sm" id="btnSelectAllCh">全选小节</button>
+            <button class="btn btn-sm" id="btnSelectNoneCh">全不选</button>
+            <button class="btn btn-sm" id="btnSelectActiveExams">勾选未交卷考试</button>
+          </div>
+        </div>
+
+        <div id="precheckBox" class="precheck-box hidden"></div>
+
+        <div id="detailBody" class="muted">尚未选择课程。提示：登录后课程列表会自动出现在上方。</div>
+      </div>
+
+      <div class="card mt16 hidden" id="globalExamCard">
+        <div class="row space-between wrap">
+          <h2>未匹配到具体课程的考试（全校考试列表）</h2>
+          <button class="btn btn-sm btn-primary" id="btnRunGlobalExams">完成勾选的全局考试</button>
+        </div>
+        <div class="table-wrap mt10">
+          <table>
+            <thead><tr><th>选择</th><th>名称</th><th>时间</th><th>时长</th><th>状态</th><th>作答状态</th><th>分数</th></tr></thead>
+            <tbody id="globalExamTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= Tab 2: 题库供应商 ================= -->
+    <section id="tab-tiku" class="tab-panel">
+      <div class="card">
+        <div class="row space-between wrap">
+          <h2>题库供应商实时状态（每次查题实时刷新）</h2>
+          <div class="row wrap">
+            <button class="btn btn-sm" id="btnProbe">探活免费接口</button>
+            <button class="btn btn-sm btn-primary" id="btnSaveProviders">保存全部 Token 与开关</button>
+          </div>
+        </div>
+        <p class="hint">每次在线搜题时，这里会显示每个供应商的名称和实时状态（查询中 / 命中 / 未命中 / 限流冷却 / 故障冷却 / 已停用）。带官网链接可点击跳转获取 Token。</p>
+        <div class="muted small mt6" id="lastQueryInfo">最近查询：-</div>
+
+        <h3 class="mt16">免费题库供应商（无需 Token）</h3>
+        <div class="table-wrap mt6">
+          <table class="provider-table">
+            <thead><tr><th>启用</th><th>供应商名称</th><th>官网 / 说明</th><th>实时状态</th><th>最近一次结果 / 说明</th><th>耗时</th></tr></thead>
+            <tbody id="freeProviderTbody"></tbody>
+          </table>
+        </div>
+
+        <h3 class="mt16">需要 Token 的题库供应商（附官网获取地址）</h3>
+        <div class="table-wrap mt6">
+          <table class="provider-table">
+            <thead><tr><th>启用</th><th>供应商名称</th><th>Token 获取网址 / 说明</th><th>Token 配置（留空不改）</th><th>实时状态</th><th>最近一次结果</th></tr></thead>
+            <tbody id="tokenProviderTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2 mt16">
+        <div class="card">
+          <h2>DeepSeek 官方 API（题库未命中时的 AI 兜底）</h2>
+          <div class="form-item">
+            <label>API Key <span class="muted small" id="dsKeyHint"></span></label>
+            <input type="password" id="deepseekApiKey" placeholder="输入官方 API Key（sk-...）" autocomplete="off" />
+          </div>
+          <div class="form-item">
+            <label>模型</label>
+            <input type="text" id="deepseekModel" list="dsModels" value="deepseek-chat" />
+            <datalist id="dsModels">
+              <option value="deepseek-chat"></option>
+              <option value="deepseek-reasoner"></option>
+            </datalist>
+          </div>
+          <div class="row wrap">
+            <button class="btn btn-primary btn-sm" id="btnSaveDs">保存 DeepSeek 配置</button>
+            <button class="btn btn-sm" id="btnTestDs">测试连接</button>
+            <button class="btn btn-sm btn-text" id="btnClearDs">清除 Key</button>
+          </div>
+          <div class="muted small mt6" id="dsTestResult"></div>
+        </div>
+
+        <div class="card">
+          <h2>本地题库缓存与文件导入</h2>
+          <div class="row space-between">
+            <span>本地题库数量：<strong id="cacheCount">0</strong> 条</span>
+            <button class="btn btn-sm btn-danger-outline" id="btnClearCache">清空本地题库</button>
+          </div>
+          <div class="form-item mt10">
+            <div class="row">
+              <select id="tikuFormat">
+                <option value="auto">自动识别</option>
+                <option value="json">JSON 数组</option>
+                <option value="csv">CSV（题目,答案）</option>
+                <option value="txt">TXT（题目=答案）</option>
+              </select>
+              <input type="file" id="tikuFile" accept=".json,.csv,.txt" />
+            </div>
+            <textarea id="tikuText" rows="4" placeholder='支持 JSON [{"question":"...","answer":"B"}]、CSV 或每行 "题目=答案"'></textarea>
+            <button class="btn btn-sm btn-primary" id="btnImportTiku">导入题库</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= Tab 3: 日志 ================= -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="card">
+        <div class="row space-between wrap">
+          <h2>实时运行日志</h2>
+          <div class="row wrap">
+            <select id="logLevelFilter">
+              <option value="all">全部</option>
+              <option value="info">普通信息</option>
+              <option value="success">成功</option>
+              <option value="warn">警告</option>
+              <option value="error">错误</option>
+            </select>
+            <label class="check inline"><input type="checkbox" id="autoScroll" checked /> 自动滚动</label>
+            <button class="btn btn-sm" id="btnClearLogs">清空显示</button>
+          </div>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+
+      <div class="card mt16">
+        <h2>答题明细与各供应商检索状态</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>时间</th><th>题干</th><th>题型</th><th>最终来源</th><th>答案</th><th>本次题库供应商状态</th></tr></thead>
+            <tbody id="questionTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

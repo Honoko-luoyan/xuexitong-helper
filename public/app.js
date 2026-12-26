@@ -1,0 +1,639 @@
+(() => {
+  const TOKEN = new URLSearchParams(location.search).get('token') || '';
+  const $ = (id) => document.getElementById(id);
+
+  let providerCatalog = [];
+  let providerStatuses = {};
+  let coursesOverview = { courses: [], globalExams: [], login: {} };
+  let currentDetail = null;
+  let selectedCourseKey = null;
+  let tikuStatsCache = { cacheCount: 0, stats: {} };
+
+  async function api(path, method = 'GET', body) {
+    const sep = path.includes('?') ? '&' : '?';
+    const resp = await fetch(`${path}${sep}token=${encodeURIComponent(TOKEN)}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', 'x-cx-token': TOKEN },
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    const data = await resp.json().catch(() => ({ ok: false, error: '响应解析失败' }));
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function labelLevel(l) {
+    return { info: '信息', success: '成功', warn: '警告', error: '错误' }[l] || l;
+  }
+
+  // ---------------- Tabs ----------------
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      $(btn.dataset.tab).classList.add('active');
+    };
+  });
+
+  // ---------------- Logs ----------------
+  function appendLog(entry) {
+    const box = $('logBox');
+    const filter = $('logLevelFilter').value;
+    const div = document.createElement('div');
+    div.className = `log-line log-${entry.level}`;
+    div.dataset.level = entry.level;
+    if (filter !== 'all' && entry.level !== filter) div.classList.add('hidden');
+    div.innerHTML = `<span class="log-time">${escapeHtml(entry.time)}</span><span>[${labelLevel(entry.level)}]</span> ${escapeHtml(entry.text)}`;
+    box.appendChild(div);
+    while (box.children.length > 700) box.removeChild(box.firstChild);
+    if ($('autoScroll').checked) box.scrollTop = box.scrollHeight;
+  }
+
+  $('logLevelFilter').onchange = () => {
+    const f = $('logLevelFilter').value;
+    document.querySelectorAll('.log-line').forEach((el) => {
+      el.classList.toggle('hidden', f !== 'all' && el.dataset.level !== f);
+    });
+  };
+  $('btnClearLogs').onclick = () => { $('logBox').innerHTML = ''; };
+
+  // ---------------- Config ----------------
+  function applyConfig(cfg) {
+    $('videoSpeedFactor').value = cfg.videoSpeedFactor;
+    $('speedLabel').textContent = `${cfg.videoSpeedFactor}x`;
+    $('speedWarn').textContent = cfg.videoSpeedFactor > 3 ? '（偏高，有被清进度风险）' : '';
+    $('skipCompleted').checked = Boolean(cfg.skipCompleted);
+    $('safeVideoMode').checked = cfg.safeVideoMode !== false;
+    $('courseAutoSubmit').checked = Boolean(cfg.courseAutoSubmit);
+    $('examAutoSubmit').checked = Boolean(cfg.examAutoSubmit);
+    $('deepseekModel').value = cfg.deepseekModel || 'deepseek-chat';
+    $('dsKeyHint').textContent = cfg.deepseekApiKeyMasked ? `（已保存：${cfg.deepseekApiKeyMasked}）` : '（未配置）';
+    $('dsBadge').textContent = cfg.hasDeepseekKey ? `DeepSeek 已配置` : 'DeepSeek 未配置';
+    $('dsBadge').className = 'badge ' + (cfg.hasDeepseekKey ? 'badge-success' : 'badge-muted');
+
+    for (const [id, masked] of Object.entries(cfg.providerTokensMasked || {})) {
+      const inp = document.querySelector(`[data-token-input="${id}"]`);
+      if (inp) inp.placeholder = masked ? `已保存 ${masked}` : '粘贴 Token';
+    }
+  }
+
+  function applyTiku(tiku) {
+    tikuStatsCache = tiku;
+    $('cacheCount').textContent = tiku.cacheCount ?? 0;
+    $('dsBadge').title = `DeepSeek 已调用 ${tiku.stats?.deepseekCalls || 0} 次`;
+    if (tiku.providerStatuses) {
+      providerStatuses = tiku.providerStatuses;
+      updateProviderStatusCells();
+    }
+  }
+
+  function providerStatusBadge(pst, meta) {
+    const st = pst?.status || pst?.lastStatus || 'idle';
+    const map = {
+      querying: ['badge-info badge-pulse', '查询中...'],
+      hit: ['badge-success', '命中/可用'],
+      miss: ['badge-muted', '未命中(接口正常)'],
+      ratelimit: ['badge-warn', '限流冷却90s'],
+      cooldown: ['badge-warn', '故障冷却中'],
+      error: ['badge-danger', '异常/不可用'],
+      disabled: ['badge-muted', '已停用'],
+      'no-token': ['badge-muted', '未配置Token']
+    };
+    if (meta?.kind === 'token' && !pst?.tokenConfigured && st === 'no-token') {
+      return `<span class="badge badge-muted">未配置Token</span>`;
+    }
+    const [cls, text] = map[st] || ['badge-muted', '待机'];
+    return `<span class="badge ${cls}">${text}</span>`;
+  }
+
+  function updateProviderStatusCells() {
+    for (const meta of providerCatalog) {
+      const pst = providerStatuses[meta.id] || {};
+      const sEl = document.querySelector(`[data-pstatus="${meta.id}"]`);
+      if (sEl) sEl.innerHTML = providerStatusBadge(pst, meta);
+      const dEl = document.querySelector(`[data-pdetail="${meta.id}"]`);
+      if (dEl) dEl.textContent = pst.lastDetail || '待机';
+      const lEl = document.querySelector(`[data-platency="${meta.id}"]`);
+      if (lEl) lEl.textContent = pst.lastLatencyMs ? `${pst.lastLatencyMs}ms` : '-';
+      const cb = document.querySelector(`[data-penabled="${meta.id}"]`);
+      if (cb && document.activeElement !== cb) cb.checked = Boolean(pst.enabled);
+    }
+  }
+
+  function renderProviderTables() {
+    const freeBody = $('freeProviderTbody');
+    const tokBody = $('tokenProviderTbody');
+    const freeList = providerCatalog.filter((p) => p.kind === 'free');
+    const tokList = providerCatalog.filter((p) => p.kind === 'token');
+
+    freeBody.innerHTML = freeList.map((p) => `
+      <tr>
+        <td><input type="checkbox" data-penabled="${p.id}" ${providerStatuses[p.id]?.enabled !== false ? 'checked' : ''} /></td>
+        <td><b>${escapeHtml(p.name)}</b></td>
+        <td><a href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">${escapeHtml(p.siteUrl)}</a><div class="muted small">${escapeHtml(p.note)}</div></td>
+        <td data-pstatus="${p.id}"></td>
+        <td data-pdetail="${p.id}" class="small"></td>
+        <td data-platency="${p.id}" class="small">-</td>
+      </tr>`).join('');
+
+    tokBody.innerHTML = tokList.map((p) => `
+      <tr>
+        <td><input type="checkbox" data-penabled="${p.id}" ${providerStatuses[p.id]?.enabled !== false ? 'checked' : ''} /></td>
+        <td><b>${escapeHtml(p.name)}</b></td>
+        <td><a href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">获取 Token / 官网 ↗</a><div class="muted small">${escapeHtml(p.siteUrl)}</div><div class="muted small">${escapeHtml(p.note)}</div></td>
+        <td>
+          <input type="password" class="tok-input" data-token-input="${p.id}" placeholder="粘贴 Token" autocomplete="off" />
+        </td>
+        <td data-pstatus="${p.id}"></td>
+        <td data-pdetail="${p.id}" class="small"></td>
+      </tr>`).join('');
+
+    updateProviderStatusCells();
+  }
+
+  // ---------------- Courses ----------------
+  function renderCourses() {
+    const courses = coursesOverview.courses || [];
+    const login = coursesOverview.login || {};
+    const lb = $('loginBadge');
+    lb.textContent = login.loggedIn ? `已登录（UID ${login.uid || ''}）` : '未检测到登录';
+    lb.className = 'badge ' + (login.loggedIn ? 'badge-success' : 'badge-muted');
+
+    if (!courses.length) {
+      $('courseTbody').innerHTML = '<tr><td colspan="5" class="muted">暂无课程数据（确认已在旁边的学习通标签页登录，或点“刷新课程列表”）</td></tr>';
+      return;
+    }
+    $('courseTbody').innerHTML = courses.map((c) => {
+      const prog = c.progress ? `${c.progress.done ?? '-'}/${c.progress.total ?? '-'}` : '点击查看';
+      const pct = c.progress && c.progress.total ? Math.round((c.progress.done / c.progress.total) * 100) + '%' : '';
+      return `<tr class="course-row ${selectedCourseKey === c.courseKey ? 'active-course' : ''}" data-ckey="${escapeHtml(c.courseKey)}">
+        <td><b>${escapeHtml(c.title)}</b></td>
+        <td>${escapeHtml(c.teacher || '-')}</td>
+        <td>${prog} <span class="muted small">${pct}</span></td>
+        <td>${c.examsCount !== null && c.examsCount !== undefined ? c.examsCount : '-'}</td>
+        <td><button class="btn btn-sm btn-primary" data-detail-btn="${escapeHtml(c.courseKey)}">${c.loadingDetail ? '加载中...' : '查看详情'}</button></td>
+      </tr>`;
+    }).join('');
+
+    document.querySelectorAll('[data-detail-btn]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        loadCourseDetail(btn.dataset.detailBtn, false);
+      };
+    });
+  }
+
+  async function loadCourseDetail(courseKey, force) {
+    selectedCourseKey = courseKey;
+    renderCourses();
+    $('detailTitle').textContent = '正在加载课程章节、任务点与考试信息（任务点爬取限速，请稍候）...';
+    $('detailBody').innerHTML = '<span class="muted">后台正在爬取章节和任务点卡片数据，日志和下方进度会实时更新...</span>';
+    $('detailActions').style.display = 'none';
+    try {
+      const r = await api('/api/courses/detail', 'POST', { courseKey, includeJobs: true, force: Boolean(force) });
+      if (r.overview) coursesOverview = r.overview;
+      if (selectedCourseKey === r.detail.courseKey) {
+        currentDetail = r.detail;
+        renderCourseDetail();
+        renderCourses();
+      }
+    } catch (err) {
+      $('detailTitle').textContent = '加载失败';
+      $('detailBody').innerHTML = `<span class="danger-text">${escapeHtml(err.message)}</span>`;
+    }
+  }
+
+  function renderCourseDetail() {
+    if (!currentDetail) return;
+    const d = currentDetail;
+    selectedCourseKey = d.courseKey;
+    const chs = d.chapters || [];
+    const exams = d.exams || [];
+    $('detailTitle').textContent = `《${d.course.title}》（${d.course.teacher || ''}） · ${chs.length} 个小节 · ${exams.length} 场考试`;
+    $('detailActions').style.display = 'flex';
+
+    // 保留已勾选的章节/考试状态
+    const prevChChecked = new Set([...document.querySelectorAll('.ch-cb:checked')].map((x) => x.dataset.chId));
+    const prevExChecked = new Set([...document.querySelectorAll('.exam-cb:checked')].map((x) => x.value));
+    const sameCourseRendered = Boolean(document.querySelector('.ch-cb'));
+
+    // 按单元分组保持顺序
+    const unitMap = new Map();
+    for (const ch of chs) {
+      const u = ch.unitTitle || '章节';
+      if (!unitMap.has(u)) unitMap.set(u, []);
+      unitMap.get(u).push(ch);
+    }
+    let chHtml = '<h3 class="mt16">章节与任务点（勾选要完成的章节；默认全选）</h3>';
+    for (const [unit, list] of unitMap) {
+      chHtml += `<div class="ch-unit"><div class="ch-unit-title">${escapeHtml(unit)}</div>`;
+      for (const ch of list) {
+        const checked = sameCourseRendered ? prevChChecked.has(ch.id) : true;
+        const statusBadge = ch.locked ? '<span class="badge badge-muted">未开放/锁定</span>' : (ch.completed ? '<span class="badge badge-success">已完成</span>' : '<span class="badge badge-warn">未完成</span>');
+        const jobsHtml = (ch.jobs && ch.jobs.length)
+          ? ch.jobs.map((j) => `<span class="job-tag ${j.isPassed ? 'passed' : 'failed'}" title="${escapeHtml(j.jobid)}">[${escapeHtml(j.typeLabel || j.type)}] ${escapeHtml(j.title || '')} ${j.isPassed ? '✓' : '✗'}</span>`).join('')
+          : `<span class="muted small">（${ch.locked ? '章节未开放' : `预计任务数 ${ch.jobCount || '-'}`}）</span>`;
+        chHtml += `<div class="ch-row">
+          <label class="check inline"><input type="checkbox" class="ch-cb" data-ch-id="${escapeHtml(ch.id)}" ${checked ? 'checked' : ''} />
+          <b>${ch.order}.</b> ${escapeHtml(ch.title)}</label> ${statusBadge}
+          <div class="mt6">${jobsHtml}</div>
+        </div>`;
+      }
+      chHtml += '</div>';
+    }
+
+    chHtml += '<h3 class="mt16">课程考试信息（默认勾选未交卷的考试）</h3>';
+    if (!exams.length) {
+      chHtml += '<div class="muted small">暂未解析到该课程的考试记录（可能老师未发布考试，或考试入口结构不同，可刷新重试）。</div>';
+    } else {
+      chHtml += `<div class="table-wrap mt6"><table>
+        <thead><tr><th>选择</th><th>考试名称</th><th>时间</th><th>时长</th><th>考试状态</th><th>作答状态</th><th>分数</th><th>方式</th></tr></thead>
+        <tbody>` + exams.map((ex) => {
+          const checked = sameCourseRendered ? prevExChecked.has(ex.id) : !ex.finished;
+          return `<tr>
+            <td><input type="checkbox" class="exam-cb" value="${escapeHtml(ex.id)}" ${checked ? 'checked' : ''} /></td>
+            <td>${escapeHtml(ex.title)}</td>
+            <td class="small">${escapeHtml(ex.startTime || '-')}</td>
+            <td class="small">${escapeHtml(ex.duration || '-')}</td>
+            <td>${escapeHtml(ex.status || '-')}</td>
+            <td>${escapeHtml(ex.answerStatus || '-')}</td>
+            <td>${escapeHtml(ex.score || '-')}</td>
+            <td class="small">${escapeHtml(ex.method || '-')}</td>
+          </tr>`;
+        }).join('') + '</tbody></table></div>';
+    }
+
+    $('detailBody').innerHTML = chHtml;
+    renderGlobalExams();
+  }
+
+  function renderGlobalExams() {
+    const list = coursesOverview.globalExams || [];
+    const box = $('globalExamCard');
+    if (!list.length) { box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+    $('globalExamTbody').innerHTML = list.slice(0, 100).map((ex) => `<tr>
+      <td><input type="checkbox" class="gexam-cb" value="${escapeHtml(ex.id)}" /></td>
+      <td>${escapeHtml(ex.title)}</td>
+      <td class="small">${escapeHtml(ex.startTime || '-')}</td>
+      <td class="small">${escapeHtml(ex.duration || '-')}</td>
+      <td>${escapeHtml(ex.status || '-')}</td>
+      <td>${escapeHtml(ex.answerStatus || '-')}</td>
+      <td>${escapeHtml(ex.score || '-')}</td>
+    </tr>`).join('');
+  }
+
+  function renderPrecheck(report, courseKey) {
+    if (!report) return;
+    const box = $('precheckBox');
+    box.classList.remove('hidden');
+    if (report.skipped || !report.sampleCount) {
+      box.innerHTML = `<b>课程题库预检未抽取到样本题</b>（${escapeHtml(report.note || '未找到测验题')}）。不影响刷课，将使用默认题库与 DeepSeek 兜底。`;
+      return;
+    }
+    const rows = (report.providers || []).map((p) => {
+      const color = p.rate >= 50 ? '#22c55e' : p.rate > 0 ? '#f59e0b' : '#64748b';
+      return `<div class="pc-row">
+        <span>${escapeHtml(p.name)}</span>
+        <div class="progress-bar"><div style="width:${p.rate}%;background:${color};"></div></div>
+        <span class="small">${p.hits}/${p.tested}（${p.rate}%）· ${p.avgMs}ms</span>
+      </div>`;
+    }).join('');
+    box.innerHTML = `<div class="row space-between"><b>课程题库预检结果（样本 ${report.sampleCount} 题，开刷时将优先使用命中率高的题库）</b></div>${rows}`;
+  }
+
+  // ---------------- Progress & Task ----------------
+  function applyProgress(p) {
+    if (!p) return;
+    const pct = Math.round(p.percent || 0);
+    $('progressBar').style.width = `${pct}%`;
+    $('progressPercent').textContent = `${pct}%`;
+    $('progressTitle').textContent = p.courseTitle ? `${p.courseTitle} — ${p.currentItemTitle || ''}` : (p.phase === 'idle' ? '当前空闲' : '任务执行中');
+    $('progressDetail').textContent = p.detailText || '';
+    if (p.precheck && (p.mode === 'course' || p.mode === 'precheck')) {
+      renderPrecheck(p.precheck);
+    }
+  }
+
+  function applyTask(t) {
+    const tb = $('taskBadge');
+    tb.className = 'badge ' + (t.status === 'running' ? 'badge-success' : t.status === 'paused' ? 'badge-warn' : 'badge-muted');
+    tb.textContent = t.status === 'running' ? `运行中：${(t.currentAction || '').slice(0, 16)}` : t.status === 'paused' ? '已暂停' : '任务空闲';
+  }
+
+  function applyBrowser(b) {
+    const bb = $('browserBadge');
+    const running = Boolean(b.running);
+    bb.textContent = b.downloading ? '下载浏览器中' : running ? '便携浏览器运行中' : '便携浏览器未运行';
+    bb.className = 'badge ' + (running ? 'badge-success' : 'badge-muted');
+  }
+
+  // ---------------- Question table ----------------
+  const STATUS_SHORT = { hit: '✓', miss: '未中', error: '错', ratelimit: '限流', cooldown: '冷却', disabled: '关' };
+  const NAME_SHORT = { '一之题库（免费直连）': '一之', '百度不挂科网页题库': '不挂科', '爱点题库（免费接口）': '爱点免费', '万能题库（免费接口）': '万能免费', 'muketool 公共接口': 'muketool' };
+
+  function traceHtml(trace) {
+    if (!trace || !trace.length) return '<span class="muted">-</span>';
+    return trace.map((t) => {
+      const short = NAME_SHORT[t.name] || t.name.slice(0, 6);
+      return `<span class="trace-badge ${escapeHtml(t.status)}" title="${escapeHtml(t.name)}：${escapeHtml(t.detail || '')}">${escapeHtml(short)}:${STATUS_SHORT[t.status] || t.status}</span>`;
+    }).join('');
+  }
+
+  function prependQuestion(q) {
+    const tbody = $('questionTbody');
+    const tr = document.createElement('tr');
+    const typeNames = { single: '单选', multiple: '多选', judge: '判断', fill: '填空' };
+    tr.innerHTML = `<td>${escapeHtml(q.time || '')}</td><td>${escapeHtml(q.stem)}</td><td>${typeNames[q.type] || q.type}</td><td>${escapeHtml(q.sourceLabel)}<div class="muted small">${escapeHtml(q.status || '')}</div></td><td>${escapeHtml(q.answer)}</td><td>${traceHtml(q.trace)}</td>`;
+    tbody.insertBefore(tr, tbody.firstChild);
+    while (tbody.children.length > 100) tbody.removeChild(tbody.lastChild);
+  }
+
+  // ---------------- Events ----------------
+  function connectEvents() {
+    const es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.kind === 'log') appendLog(msg.data);
+        else if (msg.kind === 'status') applyBrowser(msg.data);
+        else if (msg.kind === 'task') applyTask(msg.data);
+        else if (msg.kind === 'progress') applyProgress(msg.data);
+        else if (msg.kind === 'config') applyConfig(msg.data);
+        else if (msg.kind === 'courses') {
+          coursesOverview = msg.data;
+          renderCourses();
+        } else if (msg.kind === 'courseDetail') {
+          coursesOverview = coursesOverview || { courses: [] };
+          if (selectedCourseKey === msg.data.courseKey || !selectedCourseKey) {
+            currentDetail = msg.data;
+            if (selectedCourseKey === msg.data.courseKey) renderCourseDetail();
+          }
+          if (!currentDetail && msg.data.chapters) {
+            currentDetail = msg.data;
+            selectedCourseKey = msg.data.courseKey;
+            renderCourseDetail();
+          }
+        } else if (msg.kind === 'crawlProgress') {
+          $('crawlProgressText').textContent = `正在爬取课程任务点：第 ${msg.data.chapterDone}/${msg.data.chapterTotal} 节 —— ${msg.data.title}`;
+        } else if (msg.kind === 'precheck') {
+          renderPrecheck(msg.data.report);
+        } else if (msg.kind === 'providerStatus') {
+          const st = msg.data;
+          const prev = providerStatuses[st.providerId] || {};
+          providerStatuses[st.providerId] = { ...prev, ...st, lastStatus: st.status, lastDetail: st.detail, lastLatencyMs: st.latencyMs };
+          providerStatuses[st.providerId].status = st.status;
+          updateProviderStatusCells();
+          if (st.status === 'querying' || st.status === 'hit') {
+            $('lastQueryInfo').textContent = `最近查题活动：[${st.name}] ${st.status === 'querying' ? '查询中' : '命中'} — ${st.detail || ''}（题干：${st.questionShort || '-'}）`;
+          }
+        } else if (msg.kind === 'providerStatusBatch') {
+          providerStatuses = msg.data;
+          updateProviderStatusCells();
+        } else if (msg.kind === 'question') {
+          prependQuestion(msg.data);
+          refreshTikuOnly();
+        }
+      } catch {
+        // ignore
+      }
+    };
+    es.onerror = () => {
+      $('connBadge').className = 'badge badge-warn';
+      $('connBadge').textContent = '重连中';
+    };
+    es.onopen = () => {
+      $('connBadge').className = 'badge badge-success';
+      $('connBadge').textContent = 'WebUI 已连接';
+    };
+  }
+
+  let tikuTimer = null;
+  function refreshTikuOnly() {
+    clearTimeout(tikuTimer);
+    tikuTimer = setTimeout(async () => {
+      try {
+        const d = await api('/api/config');
+        applyTiku(d.tiku);
+      } catch { /* ignore */ }
+    }, 1200);
+  }
+
+  // ---------------- Buttons ----------------
+  document.querySelectorAll('[data-open-url]').forEach((btn) => {
+    btn.onclick = async () => {
+      try { await api('/api/browser/open', 'POST', { url: btn.dataset.openUrl }); } catch (e) { alert(e.message); }
+    };
+  });
+  $('btnMockCourse').onclick = async () => {
+    try { await api('/api/browser/open', 'POST', { url: `${location.origin}/mock/course` }); } catch (e) { alert(e.message); }
+  };
+
+  $('btnRefreshCourses').onclick = async () => {
+    const btn = $('btnRefreshCourses');
+    btn.disabled = true;
+    btn.textContent = '正在抓取...';
+    try {
+      const r = await api('/api/courses/refresh', 'POST', {});
+      coursesOverview = r.overview;
+      renderCourses();
+    } catch (e) {
+      alert('刷新课程失败：' + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '同步登录 / 刷新课程列表';
+    }
+  };
+
+  $('btnRefreshDetail').onclick = async () => {
+    if (selectedCourseKey) loadCourseDetail(selectedCourseKey, true);
+  };
+
+  $('btnPrecheckCourse').onclick = async () => {
+    if (!currentDetail) return alert('请先选择一门课程');
+    const btn = $('btnPrecheckCourse');
+    btn.disabled = true;
+    btn.textContent = '预检中（抽样本题+查各题库）...';
+    try {
+      const r = await api('/api/course/precheck', 'POST', { courseKey: currentDetail.courseKey });
+      renderPrecheck(r.report);
+    } catch (e) {
+      alert('预检失败：' + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '预检题库内有没有本课程';
+    }
+  };
+
+  $('btnSelectAllCh').onclick = () => document.querySelectorAll('.ch-cb').forEach((c) => (c.checked = true));
+  $('btnSelectNoneCh').onclick = () => document.querySelectorAll('.ch-cb').forEach((c) => (c.checked = false));
+  $('btnSelectActiveExams').onclick = () => document.querySelectorAll('.exam-cb').forEach((c) => (c.checked = true));
+
+  $('btnRunSelectedChapters').onclick = async () => {
+    if (!currentDetail) return alert('请先在课程列表点击一门课程的“查看详情”');
+    const ids = [...document.querySelectorAll('.ch-cb:checked')].map((x) => x.dataset.chId);
+    if (!ids.length) return alert('请至少勾选一个章节（或点“完成全部未完成章节”）');
+    if (!confirm(`将对《${currentDetail.course.title}》勾选的 ${ids.length} 个小节自动按顺序完成，含题库预检和章节测验自动提交（受章节测验自动提交开关控制）。确定开始？`)) return;
+    try {
+      await api('/api/course/start', 'POST', { courseKey: currentDetail.courseKey, chapterIds: ids, onlyUnfinished: false });
+    } catch (e) { alert(e.message); }
+  };
+
+  $('btnRunAllChapters').onclick = async () => {
+    if (!currentDetail) return alert('请先在课程列表点击一门课程的“查看详情”');
+    if (!confirm(`将从课程《${currentDetail.course.title}》未完成的章节开始按顺序自动完成到底，是否开始？`)) return;
+    try {
+      await api('/api/course/start', 'POST', { courseKey: currentDetail.courseKey, chapterIds: null, onlyUnfinished: true });
+    } catch (e) { alert(e.message); }
+  };
+
+  $('btnRunSelectedExams').onclick = async () => {
+    if (!currentDetail) return alert('请先在课程列表点击一门课程的“查看详情”');
+    const ids = [...document.querySelectorAll('.exam-cb:checked')].map((x) => x.value);
+    if (!ids.length) return alert('请至少勾选一场考试');
+    const autoHand = $('examAutoSubmit').checked;
+    if (!confirm(`即将自动进入勾选的 ${ids.length} 场考试作答。\n考试自动交卷当前为【${autoHand ? '开启（将自动交卷！）' : '关闭（仅作答保存，不交卷）'}】。\n确定继续？`)) return;
+    try {
+      await api('/api/exam/start', 'POST', { courseKey: currentDetail.courseKey, examIds: ids });
+    } catch (e) { alert(e.message); }
+  };
+
+  $('btnRunGlobalExams').onclick = async () => {
+    const checkedIds = new Set([...document.querySelectorAll('.gexam-cb:checked')].map((x) => x.value));
+    const exams = (coursesOverview.globalExams || []).filter((e) => checkedIds.has(e.id));
+    if (!exams.length) return alert('请勾选要执行的全局考试');
+    if (!confirm(`将对勾选的 ${exams.length} 场考试自动作答（自动交卷：${$('examAutoSubmit').checked ? '开' : '关'}），确定？`)) return;
+    try {
+      await api('/api/exam/start', 'POST', { exams });
+    } catch (e) { alert(e.message); }
+  };
+
+  $('btnTaskPause').onclick = () => api('/api/task/pause', 'POST', {}).catch((e) => alert(e.message));
+  $('btnTaskStop').onclick = () => api('/api/task/stop', 'POST', {}).catch((e) => alert(e.message));
+  $('btnCurrentPageStart').onclick = () => api('/api/task/start', 'POST', {}).catch((e) => alert(e.message));
+  $('btnSubmitWork').onclick = async () => {
+    if (!confirm('确定提交当前页作业？')) return;
+    try { await api('/api/task/submit', 'POST', {}); } catch (e) { alert(e.message); }
+  };
+
+  const savePart = (patch) => api('/api/config', 'POST', patch).catch((e) => alert(e.message));
+  $('videoSpeedFactor').oninput = (e) => { $('speedLabel').textContent = `${e.target.value}x`; };
+  $('videoSpeedFactor').onchange = (e) => savePart({ videoSpeedFactor: Number(e.target.value) });
+  $('skipCompleted').onchange = (e) => savePart({ skipCompleted: e.target.checked });
+  $('safeVideoMode').onchange = (e) => savePart({ safeVideoMode: e.target.checked });
+  $('courseAutoSubmit').onchange = (e) => savePart({ courseAutoSubmit: e.target.checked });
+  $('examAutoSubmit').onchange = (e) => {
+    if (e.target.checked && !confirm('【高风险确认】开启后，考试模式答完将自动点击“交卷”，交卷后通常不可修改。确定开启？')) {
+      e.target.checked = false;
+      return;
+    }
+    savePart({ examAutoSubmit: e.target.checked });
+  };
+
+  $('btnSaveProviders').onclick = async () => {
+    const tokens = {};
+    document.querySelectorAll('[data-token-input]').forEach((inp) => {
+      if (inp.value.trim()) tokens[inp.dataset.tokenInput] = inp.value.trim();
+    });
+    const enabled = {};
+    document.querySelectorAll('[data-penabled]').forEach((cb) => {
+      enabled[cb.dataset.penabled] = cb.checked;
+    });
+    try {
+      const r = await api('/api/config', 'POST', { providerTokens: tokens, providerEnabled: enabled });
+      applyConfig(r.config);
+      applyTiku(r.tiku);
+      document.querySelectorAll('[data-token-input]').forEach((inp) => (inp.value = ''));
+      alert('已保存题库 Token 与启用开关');
+    } catch (e) { alert(e.message); }
+  };
+
+  $('btnProbe').onclick = async () => {
+    try {
+      const r = await api('/api/tiku/probe', 'POST', {});
+      providerStatuses = r.providerStatuses;
+      updateProviderStatusCells();
+    } catch (e) { alert(e.message); }
+  };
+
+  $('btnSaveDs').onclick = async () => {
+    const patch = { deepseekModel: $('deepseekModel').value.trim() };
+    const key = $('deepseekApiKey').value.trim();
+    if (key) patch.deepseekApiKey = key;
+    try {
+      const r = await api('/api/config', 'POST', patch);
+      applyConfig(r.config);
+      $('deepseekApiKey').value = '';
+      $('dsTestResult').textContent = '已保存';
+    } catch (e) { alert(e.message); }
+  };
+  $('btnClearDs').onclick = () => savePart({ deepseekApiKey: '__CLEAR__' });
+  $('btnTestDs').onclick = async () => {
+    $('dsTestResult').textContent = '正在测试...';
+    try {
+      const body = { model: $('deepseekModel').value.trim() };
+      const key = $('deepseekApiKey').value.trim();
+      if (key) body.apiKey = key;
+      const res = await api('/api/deepseek/test', 'POST', body);
+      if (res.config) applyConfig(res.config);
+      $('deepseekApiKey').value = '';
+      $('dsTestResult').textContent = res.message || '';
+    } catch (e) { $('dsTestResult').textContent = '测试失败：' + e.message; }
+  };
+
+  $('tikuFile').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    $('tikuText').value = await f.text();
+    if (f.name.endsWith('.json')) $('tikuFormat').value = 'json';
+    else if (f.name.endsWith('.csv')) $('tikuFormat').value = 'csv';
+  };
+  $('btnImportTiku').onclick = async () => {
+    const text = $('tikuText').value.trim();
+    if (!text) return alert('请粘贴题库文本或选择文件');
+    try {
+      const r = await api('/api/tiku/import', 'POST', { text, format: $('tikuFormat').value });
+      alert(`成功导入 ${r.added} 条题目`);
+      $('tikuText').value = '';
+      refreshTikuOnly();
+    } catch (e) { alert('导入失败：' + e.message); }
+  };
+  $('btnClearCache').onclick = async () => {
+    if (!confirm('确定清空本地所有缓存与已导入题库？')) return;
+    await api('/api/tiku/clear', 'POST', {});
+    refreshTikuOnly();
+  };
+
+  // ---------------- Init ----------------
+  async function init() {
+    try {
+      const data = await api('/api/state');
+      providerCatalog = data.providerCatalog || [];
+      coursesOverview = data.coursesOverview || { courses: [], globalExams: [], login: {} };
+      applyConfig(data.config);
+      renderProviderTables();
+      applyTiku(data.tiku);
+      renderCourses();
+      applyBrowser(data.browser);
+      applyTask(data.task);
+      applyProgress(data.task.progress);
+      $('logBox').innerHTML = '';
+      (data.logs || []).forEach(appendLog);
+      (data.task.questions || []).slice().reverse().forEach(prependQuestion);
+      $('connBadge').className = 'badge badge-success';
+      $('connBadge').textContent = 'WebUI 已连接';
+      connectEvents();
+    } catch (err) {
+      $('connBadge').className = 'badge badge-danger';
+      $('connBadge').textContent = '连接失败：' + err.message;
+    }
+  }
+
+  init();
+})();

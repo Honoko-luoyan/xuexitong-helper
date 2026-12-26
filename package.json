@@ -1,0 +1,17 @@
+{
+  "name": "xuexitong-helper",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "description": "学习通辅助工具 xuexitong-helper V1.0.1（便携 Chrome for Testing + 本地 WebUI）",
+  "scripts": {
+    "start": "node src/launcher.js",
+    "verify": "node test/verify.mjs",
+    "verify:launcher": "node test/verify-launcher.mjs",
+    "verify:v101": "node test/verify-v1.0.1.mjs"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "playwright-core": "^1.58.0"
+  }
+}

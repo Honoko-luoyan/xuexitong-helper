@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>模拟在线考试试卷</title>
+  <style>
+    body { font-family: sans-serif; padding: 16px; }
+    .question-item { border-bottom: 1px solid #ddd; padding: 10px 0; }
+    .stem { font-weight: bold; margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+  <h3>思想道德与法治期末模拟考试卷</h3>
+  <div id="banner">考试中</div>
+
+  <div class="question-item" data-qtype="single">
+    <div class="stem">【单选题】中国的首都是哪里？</div>
+    <div><label><input type="radio" name="e1" /> A. 北京</label></div>
+    <div><label><input type="radio" name="e1" /> B. 上海</label></div>
+    <div><label><input type="radio" name="e1" /> C. 广州</label></div>
+  </div>
+  <div class="question-item" data-qtype="single">
+    <div class="stem">【单选题】模拟未入库单选：水的化学式是什么？</div>
+    <div><label><input type="radio" name="e2" /> A. O2</label></div>
+    <div><label><input type="radio" name="e2" /> B. H2O</label></div>
+    <div><label><input type="radio" name="e2" /> C. CO2</label></div>
+  </div>
+  <div class="question-item" data-qtype="judge">
+    <div class="stem">【判断题】模拟未入库判断：地球围绕太阳公转。</div>
+    <div><label><input type="radio" name="e3" /> A. 正确</label></div>
+    <div><label><input type="radio" name="e3" /> B. 错误</label></div>
+  </div>
+
+  <div style="margin-top:16px;">
+    <button type="button">保存</button>
+    <button type="button" id="examHandInBtn">交卷</button>
+  </div>
+
+  <script>
+    const examId = new URLSearchParams(location.search).get('exam') || 'E1';
+    document.getElementById('examHandInBtn').addEventListener('click', () => {
+      const answers = [];
+      document.querySelectorAll('.question-item').forEach((item) => {
+        const c = [...item.querySelectorAll('input:checked')].map((i) => i.parentElement.innerText.trim());
+        answers.push(c.join('#'));
+      });
+      fetch('/mock/api/exam-submit', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ examId, answers })
+      }).then(() => {
+        document.getElementById('banner').textContent = '已交卷';
+        document.getElementById('examHandInBtn').textContent = '已交卷';
+      });
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>模拟视频播放器</title>
+  <style>
+    body { font-family: sans-serif; padding: 16px; }
+    video { width: 480px; height: 260px; background: #111; }
+    .pop-question { border: 2px solid #ef4444; background: #fff7ed; padding: 12px; margin-top: 12px; width: 460px; }
+  </style>
+</head>
+<body>
+  <h4>模拟超星播放器（原生读取 video.currentTime 发心跳）</h4>
+  <video id="v"></video>
+  <div id="statusText">播放器就绪</div>
+
+  <script>
+    const jobId = new URLSearchParams(location.search).get('job') || 'J1';
+    const v = document.getElementById('v');
+    const DURATION = 20;
+    Object.defineProperty(v, 'duration', { get: () => DURATION, configurable: true });
+    // 模拟无媒体源时也可读取虚拟 currentTime 驱动播放器
+    v.muted = true;
+
+    let popupShown = false;
+    let lastPlayTime = v.currentTime;
+
+    setInterval(() => {
+      // 与真实播放器一致：从 video.currentTime 和 paused 属性推算已观看时长
+      if (!v.paused) {
+        const cur = v.currentTime;
+        lastPlayTime = cur;
+        document.getElementById('statusText').textContent = `播放中 currentTime=${cur.toFixed(1)}s`;
+        fetch('/mock/heartbeat?job=' + jobId, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ job: jobId, playTime: cur, duration: DURATION })
+        }).catch(() => {});
+      }
+
+      if (!popupShown && jobId === 'J2' && v.currentTime >= 5 && v.currentTime < DURATION - 2) {
+        popupShown = true;
+        showPopup();
+      }
+    }, 800);
+
+    v.addEventListener('ended', () => {
+      document.getElementById('statusText').textContent = '视频已播放结束';
+      fetch('/mock/heartbeat?job=' + jobId, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job: jobId, playTime: DURATION, duration: DURATION, ended: true })
+      }).then(() => {
+        window.top.postMessage({ type: 'mockJobDone', job: jobId }, '*');
+      });
+    });
+
+    function showPopup() {
+      const pop = document.createElement('div');
+      pop.className = 'pop-question';
+      pop.setAttribute('data-popup-quiz', '1');
+      pop.innerHTML = `
+        <div class="question-item" data-qtype="single">
+          <div class="stem">中国的首都是哪里？</div>
+          <div class="options">
+            <div class="option"><label><input type="radio" name="popup_q" /> 上海</label></div>
+            <div class="option"><label><input type="radio" name="popup_q" /> 北京</label></div>
+            <div class="option"><label><input type="radio" name="popup_q" /> 广州</label></div>
+          </div>
+        </div>
+        <button type="button" id="closePopBtn">继续播放</button>
+      `;
+      document.body.appendChild(pop);
+      document.getElementById('closePopBtn').addEventListener('click', () => {
+        pop.remove();
+      });
+    }
+  </script>
+</body>
+</html>
